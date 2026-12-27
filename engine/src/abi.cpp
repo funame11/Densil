@@ -56,6 +56,9 @@ densil_status densil_engine_ready(densil_engine* e) {
 densil_status densil_step_submit(densil_engine* e, const densil_step* s, uint64_t* ticket) {
   return guard([&] { need(ticket) = ref(e).submit(need(s)); });
 }
+densil_status densil_read_submit(densil_engine* e, const densil_read* r, uint64_t* ticket) {
+  return guard([&] { need(ticket) = ref(e).submit_read(need(r)); });
+}
 densil_status densil_step_mask(densil_engine* e, uint64_t ticket, const uint32_t* bits, uint32_t n) {
   return guard([&] { ref(e).mask(ticket, bits, n); });
 }

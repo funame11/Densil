@@ -67,15 +67,14 @@ pub struct Pace {
 
 /// `sequences` 件を同時に進めるとき、最も速くなるトークン数。`steps` は T = 1 からの 1 ステップの時間。
 ///
-/// `input` は、出力 1 トークンあたりの入力のトークン数。入力は、できるだけまとめて計算する。
-pub fn pace(steps: &[f64], method: Method, draft_s: f64, sequences: u32, input: f64) -> Pace {
+/// `reading` は、出力 1 トークンごとに、入力を読むのにかかる時間。
+pub fn pace(steps: &[f64], method: Method, draft_s: f64, sequences: u32, reading: f64) -> Pace {
     let n = f64::from(sequences);
     let most = match method {
         Method::None => sequences as usize,
         _ => steps.len(),
     };
     let limit = Config::default().itl_limit_s;
-    let reading = input * steps.last().map_or(0.0, |s| s / steps.len() as f64);
     let mut best = Pace {
         tokens: sequences,
         speed: 0.0,
@@ -144,8 +143,8 @@ mod tests {
     #[test]
     fn long_inputs_count() {
         let steps = [0.2; 64];
-        let speed = |input| pace(&steps, DFLASH, 0.01, 1, input).speed;
-        assert!((1.0 / speed(2.0) - 1.0 / speed(0.0) - 2.0 * 0.2 / 64.0).abs() < 1e-12);
+        let speed = |reading| pace(&steps, DFLASH, 0.01, 1, reading).speed;
+        assert!((1.0 / speed(0.006) - 1.0 / speed(0.0) - 0.006).abs() < 1e-12);
     }
 
     /// 1 ステップが長くなりすぎる候補の数は選ばない。

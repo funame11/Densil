@@ -1,5 +1,7 @@
 //! 1 ステップの時間の見積もり。コストモデルの予測を、実測で直し続ける。
 
+use densil_plan::ReadTime;
+
 #[derive(Debug, Clone)]
 pub struct StepTimes {
     /// T = 1 から順に、コストモデルが予測した秒数。
@@ -10,6 +12,9 @@ pub struct StepTimes {
     bias: Vec<f64>,
     /// 1 系列分のドラフトにかかる秒数。
     draft: f64,
+    /// まとめて読む時間の予測と、実測との比。
+    read: ReadTime,
+    read_scale: f64,
     /// 最初の [`EARLY`] ステップの、トークン数、見込みの秒数、実測の秒数。
     pub early: Vec<(usize, f64, f64)>,
 }
@@ -20,7 +25,16 @@ const EARLY: usize = 20;
 impl StepTimes {
     pub fn new(model: Vec<f64>, draft: f64) -> Self {
         assert!(!model.is_empty());
+        let n = model.len();
+        let each = (model[n - 1] - model[0]) / (n - 1).max(1) as f64;
         Self {
+            // 予測がなければ、ステップをそのまま延ばした値から始める
+            read: ReadTime {
+                sent: 0.0,
+                fixed: model[0] - each,
+                each,
+            },
+            read_scale: 1.0,
             bias: vec![1.0; model.len()],
             model,
             scale: 1.0,
@@ -33,6 +47,35 @@ impl StepTimes {
     pub fn replace(&mut self, model: Vec<f64>) {
         assert_eq!(model.len(), self.model.len());
         self.model = model;
+    }
+
+    /// まとめて読む時間の予測を差し替える。
+    pub fn expect_read(&mut self, r: ReadTime) {
+        self.read = r;
+    }
+
+    /// T トークンをまとめて読む秒数。
+    pub fn read(&self, t: usize) -> f64 {
+        self.read.at(t as f64) * self.read_scale
+    }
+
+    /// 入力の続きの T トークンを、ステップに分けるより、まとめて読むほうが速いか。
+    pub fn prefers_read(&self, t: usize) -> bool {
+        self.read(t) < self.steps(t)
+    }
+
+    /// T トークンを、できるだけ大きいステップに分けて計算する秒数。
+    fn steps(&self, t: usize) -> f64 {
+        let most = self.model.len();
+        let rest = match t % most {
+            0 => 0.0,
+            r => self.step(r),
+        };
+        (t / most) as f64 * self.step(most) + rest
+    }
+
+    pub fn observe_read(&mut self, t: usize, seconds: f64) {
+        self.read_scale *= (seconds / self.read(t)).clamp(0.5, 2.0).powf(0.3);
     }
 
     pub fn max_tokens(&self) -> usize {
@@ -57,6 +100,10 @@ impl StepTimes {
         }
         if !usual {
             return;
+        }
+        if t >= self.model.len() {
+            // まとめて読むのを避けている間に、遅かった原因がなくなることがある。少しずつ予測へ戻す
+            self.read_scale = self.read_scale.powf(0.97);
         }
         // 他のアプリなどによる一時的な遅れに引きずられないよう、1 回の影響を抑える
         let r = (seconds / self.step(t)).clamp(0.5, 2.0);
@@ -101,6 +148,28 @@ impl StepTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_are_used_only_while_they_pay() {
+        let model: Vec<f64> = (1..=64).map(|t| 0.2 + 0.01 * f64::from(t)).collect();
+        let mut s = StepTimes::new(model, 0.0);
+        assert!(s.prefers_read(256), "固定分が 1 度で済む");
+        s.expect_read(ReadTime {
+            sent: 0.5,
+            fixed: 0.05,
+            each: 0.004,
+        });
+        assert!((s.read(64) - 0.5).abs() < 1e-12 && (s.read(256) - 1.074).abs() < 1e-12);
+        // 64 トークンのステップは 0.84 秒、30 トークンなら 0.5 秒
+        let from = (1..=256).find(|&t| s.prefers_read(t)).unwrap();
+        assert_eq!(from, 31);
+        assert!((from..=256).all(|t| s.prefers_read(t)));
+        // 見込みより遅ければやめ、原因がなくなれば、また試す
+        (0..20).for_each(|_| s.observe_read(256, 6.0));
+        assert!((s.read(256) - 6.0).abs() < 0.1 && !s.prefers_read(256));
+        (0..60).for_each(|_| s.observe_step(64, 0.84, true));
+        assert!(s.prefers_read(256));
+    }
 
     #[test]
     fn follows_the_machine() {

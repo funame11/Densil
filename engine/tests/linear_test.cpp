@@ -222,7 +222,7 @@ struct Handle {
     }
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HD, c.vocab = V;
-    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = STATES, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = igpu;
+    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = STATES, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = igpu, c.max_read = 256;
     c.norm_eps = EPS, c.post_norm_eps = EPS, c.logit_scale = 1, c.features = DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM | DENSIL_MODEL_HALF_ROPE;
     c.vram_budget = 1 << 28, c.pinned_budget = 1 << 26, c.layers = ls.data();
     c.rope_dims = ROPE;
@@ -295,6 +295,17 @@ struct Handle {
     }
     q = qs[0];
     return all;
+  }
+  // まとめて読む。系列 i は、先頭から save_at 個まで進めた状態を、RAM の i 番目の領域に残す
+  ref::Vec read(std::vector<Seq>& qs, const std::vector<std::vector<uint32_t>>& next, uint32_t save_at = DENSIL_NONE) {
+    std::vector<densil_commit> c;
+    for (size_t i = 0; i < qs.size(); ++i) {
+      const auto n = uint32_t(next[i].size());
+      const bool save = save_at <= n && i < SAVED;
+      grow(qs[i], qs[i].length + n), c.push_back({qs[i].view(), next[i].data(), n, save ? save_at : 0, save ? uint32_t(STATES + i) : DENSIL_NONE, 0});
+    }
+    for (size_t i = 0; i < qs.size(); ++i) qs[i].length += uint32_t(next[i].size());
+    return ref::read(e, c, V);
   }
   using Drafts = std::pair<std::vector<uint32_t>, ref::Vec>;
   Drafts draft(const std::vector<Seq>& qs, const std::vector<uint32_t>& next, uint32_t want = BLOCK - 1, float least = 0) {
@@ -508,6 +519,51 @@ TEST(Mtp, DoesNotDependOnHowTheSequenceWasComputed) {
   // 見込みが下がったらやめる
   const auto one = other.draft({q}, {2}, 1, 1.5f);
   EXPECT_TRUE(std::equal(one.first.begin(), one.first.begin() + TOP, want[2].first.begin()));
+}
+
+// まとめて読んでも、1 ステップずつ進めたときと、ロジットも、残した状態からの続きも、候補も、ビット単位で同じ。
+TEST(Mtp, ReadsMatchSteps) {
+  std::vector<std::vector<uint32_t>> t;
+  std::vector<ref::Vec> want;
+  std::vector<Handle::Drafts> drafts;
+  Handle plain("GGGG", true, true);
+  for (uint32_t i = 0; i < STATES; ++i) {
+    t.push_back(text(450 - 130 * int(i), 60 + i));
+    plain.copy(DENSIL_NONE, 0);
+    Seq q;
+    want.push_back(plain.run(q, t[i], {16})), drafts.push_back(plain.draft({q}, {i}));
+  }
+  const auto one = [&](const ref::Vec& v, size_t p) { return ref::Vec(v.begin() + ptrdiff_t(p * V), v.begin() + ptrdiff_t((p + 1) * V)); };
+  for (const char* places : {"GGGG", "SSSS", "GSRG", "gsrg", "rRrR"}) {
+    Handle h(places, true, true);
+    for (uint32_t save : {0u, 1u, 37u, 64u, 200u, 256u}) {  // 1 つの系列
+      h.copy(DENSIL_NONE, 0);
+      std::vector<Seq> q(1);
+      EXPECT_TRUE(equal(h.read(q, {{t[0].begin(), t[0].begin() + 256}}, save), one(want[0], 255))) << places;
+      EXPECT_TRUE(equal(h.read(q, {{t[0].begin() + 256, t[0].end()}}), one(want[0], t[0].size() - 1))) << places;
+      EXPECT_TRUE(h.draft(q, {0}) == drafts[0]) << places;
+      q[0].length = save, q[0].state = 1;
+      h.copy(STATES, 1);
+      EXPECT_TRUE(equal(h.run(q[0], {t[0].begin(), t[0].begin() + 300}, {16, 5}), {want[0].begin() + ptrdiff_t(save * V), want[0].begin() + 300 * V})) << places << " " << save << " から";
+    }
+    std::vector<Seq> qs(STATES);  // 同時に読む
+    for (uint32_t i = 0; i < STATES; ++i) qs[i].state = STATES - 1 - i, h.copy(DENSIL_NONE, i);
+    while (qs[0].length < t[0].size()) {
+      std::vector<Seq> now;
+      std::vector<size_t> who;
+      std::vector<std::vector<uint32_t>> next;
+      for (size_t i = 0; i < STATES; ++i) {
+        const uint32_t p = qs[i].length, n = std::min(uint32_t(t[i].size()) - p, 80u + uint32_t(i) * 5);
+        if (n) now.push_back(qs[i]), who.push_back(i), next.emplace_back(t[i].begin() + p, t[i].begin() + p + n);
+      }
+      const auto l = h.read(now, next, 11);
+      for (size_t k = 0; k < now.size(); ++k) {
+        qs[who[k]] = now[k];
+        EXPECT_TRUE(equal(one(l, k), one(want[who[k]], now[k].length - 1))) << places << " " << who[k];
+      }
+    }
+    for (uint32_t i = 0; i < STATES; ++i) EXPECT_TRUE(h.draft({qs[i]}, {i}) == drafts[i]) << places << " " << i;
+  }
 }
 
 TEST(Linear, BadStatesAreRefused) {

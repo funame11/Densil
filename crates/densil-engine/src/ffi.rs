@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -120,6 +120,9 @@ pub struct Config {
     /// グローバル層だけの寸法。0 なら `n_kv_head` と `head_dim` と同じ。
     pub global_kv_heads: u32,
     pub global_head_dim: u32,
+    /// まとめて読むトークン数の上限。0 なら使わない。
+    pub max_read: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -223,6 +226,19 @@ pub struct Commit {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct Read {
+    /// `tokens` は、トークンの番号そのもの。
+    pub seqs: *const Commit,
+    /// `token` は `seqs` の添字。
+    pub picks: *const Pick,
+    pub n_seqs: u32,
+    pub n_picks: u32,
+    pub n_masks: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct Draft {
     pub seq: Seq,
     pub token: u32,
@@ -249,6 +265,8 @@ pub struct Info {
     pub pcie_peak: f64,
     pub threads: u32,
     pub avx_vnni: u32,
+    pub max_read: u32,
+    pub reserved: u32,
 }
 
 /// 累積の計測値。時間はナノ秒。
@@ -362,6 +380,7 @@ api! {
     tensor_commit = b"densil_tensor_commit\0": fn(E) -> Status;
     ready = b"densil_engine_ready\0": fn(E) -> Status;
     submit = b"densil_step_submit\0": fn(E, *const Step, *mut u64) -> Status;
+    submit_read = b"densil_read_submit\0": fn(E, *const Read, *mut u64) -> Status;
     mask = b"densil_step_mask\0": fn(E, u64, *const u32, u32) -> Status;
     wait = b"densil_step_wait\0": fn(E, u64, *mut Output, *mut f32) -> Status;
     cancel = b"densil_step_cancel\0": fn(E, u64) -> Status;
@@ -401,12 +420,13 @@ mod tests {
         assert_eq!(size("densil_pick"), size_of::<Pick>());
         assert_eq!(size("densil_step"), size_of::<Step>());
         assert_eq!(size("densil_commit"), size_of::<Commit>());
+        assert_eq!(size("densil_read"), size_of::<Read>());
         assert_eq!(size("densil_draft"), size_of::<Draft>());
         assert_eq!(size("densil_output"), size_of::<Output>());
         assert_eq!(size("densil_info"), size_of::<Info>());
         assert_eq!(size("densil_stats"), size_of::<Stats>());
         assert_eq!(size("densil_layer_time"), size_of::<LayerTime>());
-        assert_eq!(header.matches("static_assert(sizeof(").count(), 15);
+        assert_eq!(header.matches("static_assert(sizeof(").count(), 16);
         assert!(header.contains(&format!("DENSIL_ABI_VERSION {ABI_VERSION}u")));
     }
 

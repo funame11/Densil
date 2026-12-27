@@ -74,6 +74,23 @@ impl Calibration {
     }
 }
 
+/// 長い入力をまとめて読む時間。重みの転送と計算は重なって進むので、長いほうで決まる。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadTime {
+    /// VRAM にない重みを、1 度ずつ送る秒数。
+    pub sent: f64,
+    /// 計算の固定分と、1 トークンあたりの秒数。
+    pub fixed: f64,
+    pub each: f64,
+}
+
+impl ReadTime {
+    /// T トークンを読む秒数。
+    pub fn at(&self, tokens: f64) -> f64 {
+        self.sent.max(self.fixed + self.each * tokens)
+    }
+}
+
 fn wrap(e: CostError) -> Error {
     Error::invalid(e.to_string())
 }
@@ -102,6 +119,21 @@ impl Calibration {
         }
         .with_streamed(rates, streamed)
         .map_err(wrap)
+    }
+
+    /// VRAM にない `sent` バイトを送り、GPU が `layers` 層すべてを計算して、入力をまとめて読む時間。
+    pub fn read(&self, sent: u64, layers: u32) -> ReadTime {
+        let gpu = |t| {
+            let p = self.at(t);
+            p.serial_s + f64::from(layers) * p.gpu_ffn_s
+        };
+        // T = 1 と 64 の差から、1 トークンあたりの分を求める
+        let each = (gpu(64.0) - gpu(1.0)).max(0.0) / 63.0;
+        ReadTime {
+            sent: sent as f64 / (self.at(64.0).pcie * 1e9),
+            fixed: gpu(1.0) - each,
+            each,
+        }
     }
 
     /// 点が 1 つ以上あり、T の順に並び、値がすべて正であることを確かめる。

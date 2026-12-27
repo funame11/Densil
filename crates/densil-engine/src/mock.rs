@@ -5,8 +5,8 @@
 //! そこまでのトークン列そのものを持ち、KV の列と一致するかを確かめる。
 
 use crate::{
-    Backend, Commit, Draft, DraftLimits, Interrupt, KV_BLOCK, Lattice, Limits, NONE, Output,
-    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_states,
+    Backend, Commit, Draft, DraftLimits, Interrupt, KV_BLOCK, Lattice, Limits, NONE, Output, Read,
+    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_read, check_states,
 };
 use densil_core::{Error, Result, pick, tr};
 use std::sync::Arc;
@@ -39,6 +39,8 @@ pub struct MockBackend {
     interrupted: Arc<Flag>,
     /// これまでに計算したトークン数の列。
     pub batches: Vec<u32>,
+    /// そのうち、まとめて読んだもの。
+    pub reads: Vec<u32>,
     pub places: Vec<u32>,
 }
 
@@ -59,6 +61,16 @@ struct Pending {
     logits: bool,
     masks: u32,
     bits: Option<Vec<u32>>,
+    /// まとめて読む計算が終わったときに書くもの。
+    read: Option<Vec<Written>>,
+}
+
+/// まとめて読んだ、1 つの系列。
+struct Written {
+    /// 位置、トークン、グローバル層とローカル層のブロック。
+    kv: Vec<(u32, u32, [u32; 2])>,
+    /// 状態の番号と、そこまでのトークン列。
+    states: Vec<(u32, Vec<u32>)>,
 }
 
 /// 偏りのない 64 ビットの混ぜ合わせ。
@@ -90,6 +102,7 @@ impl MockBackend {
             accuracy: 70,
             interrupted: Arc::default(),
             batches: Vec::new(),
+            reads: Vec::new(),
             places: Vec::new(),
         }
     }
@@ -139,6 +152,37 @@ impl MockBackend {
         Ok(tokens)
     }
 
+    fn check_idle(&self) -> Result<()> {
+        match self.pending {
+            Some(_) => Err(Error::invalid(pick(
+                "the previous step has not finished",
+                "前のステップが終わっていません",
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// `n` トークンの計算を始める。
+    fn start(&mut self, n: u32) -> Ticket {
+        let d = (self.clock)(n);
+        self.now += d;
+        self.stats.steps += 1;
+        self.stats.tokens += u64::from(n);
+        self.stats.step_ns += d.as_nanos() as u64;
+        self.batches.push(n);
+        self.interrupted.0.store(false, Ordering::Release);
+        self.next += 1;
+        self.done = None;
+        Ticket(self.next - 1)
+    }
+
+    /// KV の 1 つの位置に書く。
+    fn put(&mut self, p: u32, [g, l]: [u32; 2], value: Option<(u32, u32)>) {
+        let at = (p % KV_BLOCK) as usize;
+        self.global[g as usize][at] = value;
+        self.local[l as usize][at] = value;
+    }
+
     /// 温度が 0 でなければ、シードと位置で決まるずれを加える。
     fn choose(&self, history: &[u32], s: &crate::Sampling) -> u32 {
         let t = (self.model)(history);
@@ -156,12 +200,7 @@ impl Backend for MockBackend {
     }
 
     fn submit(&mut self, step: &Step) -> Result<Ticket> {
-        if self.pending.is_some() {
-            return Err(Error::invalid(pick(
-                "the previous step has not finished",
-                "前のステップが終わっていません",
-            )));
-        }
+        self.check_idle()?;
         check(step, self.limits)?;
         let base = step
             .seqs
@@ -182,17 +221,7 @@ impl Backend for MockBackend {
             .iter()
             .map(|p| (self.choose(&history[p.token as usize], &p.sampling), p.mask))
             .collect();
-        let n = step.tokens.len() as u32;
-        let d = (self.clock)(n);
-        self.now += d;
-        self.stats.steps += 1;
-        self.stats.tokens += u64::from(n);
-        self.stats.step_ns += d.as_nanos() as u64;
-        self.batches.push(n);
-        self.interrupted.0.store(false, Ordering::Release);
-        let ticket = Ticket(self.next);
-        self.next += 1;
-        self.done = None;
+        let ticket = self.start(step.tokens.len() as u32);
         self.pending = Some(Pending {
             ticket,
             tokens: step
@@ -205,6 +234,57 @@ impl Backend for MockBackend {
             logits: step.logits,
             masks: step.masks,
             bits: None,
+            read: None,
+        });
+        Ok(ticket)
+    }
+
+    /// 終わるまでは、書き込む先と状態を壊しておく。途中でやめれば、そのまま残る。
+    fn submit_read(&mut self, read: &Read) -> Result<Ticket> {
+        self.check_idle()?;
+        check_read(read, self.limits)?;
+        let (mut written, mut all) = (Vec::new(), Vec::new());
+        for c in read.seqs {
+            let base = self.read(&c.seq)?;
+            let end = c.seq.length + c.tokens.len() as u32;
+            // 途中で範囲から外れるブロックも、最後まで使う
+            let kv: Vec<_> = (c.seq.length..end)
+                .zip(c.tokens)
+                .map(|(p, &t)| {
+                    let b = (p / KV_BLOCK) as usize;
+                    (p, t, [c.seq.global[b], c.seq.local[b]])
+                })
+                .collect();
+            let history = [&base[..], c.tokens].concat();
+            let mut states = Vec::new();
+            if !self.states.is_empty() {
+                states.push((c.seq.state, history.clone()));
+                let saved = |s: crate::Save| (s.to, history[..base.len() + s.at as usize].to_vec());
+                states.extend(c.save.map(saved));
+            }
+            all.push(history);
+            written.push(Written { kv, states });
+        }
+        for w in &written {
+            w.kv.iter().for_each(|&(p, _, b)| self.put(p, b, None));
+            w.states
+                .iter()
+                .for_each(|&(s, _)| self.states[s as usize] = None);
+        }
+        let choices = read.picks.iter();
+        let choices = choices.map(|p| (self.choose(&all[p.token as usize], &p.sampling), p.mask));
+        let choices = choices.collect();
+        let n = read.seqs.iter().map(|c| c.tokens.len() as u32).sum();
+        let ticket = self.start(n);
+        self.reads.push(n);
+        self.pending = Some(Pending {
+            ticket,
+            tokens: Vec::new(),
+            choices,
+            logits: false,
+            masks: read.masks,
+            bits: None,
+            read: Some(written),
         });
         Ok(ticket)
     }
@@ -260,7 +340,19 @@ impl Backend for MockBackend {
                     .extend((0..vocab).map(|t| if t == c { 0.0 } else { -100.0 }));
             }
         }
-        self.done = Some((ticket, p.tokens));
+        match p.read {
+            None => self.done = Some((ticket, p.tokens)),
+            Some(all) => {
+                for w in all {
+                    for (p, t, b) in w.kv {
+                        self.put(p, b, Some((p, t)));
+                    }
+                    for (s, tokens) in w.states {
+                        self.states[s as usize] = Some(tokens);
+                    }
+                }
+            }
+        }
         Ok(r)
     }
 
@@ -278,9 +370,8 @@ impl Backend for MockBackend {
                 let p = c.seq.length + i as u32;
                 match tokens.get(t as usize) {
                     Some(&[q, id, up]) if q == p && up == parent => {
-                        let (b, at) = ((p / KV_BLOCK) as usize, (p % KV_BLOCK) as usize);
-                        self.global[c.seq.global[b] as usize][at] = Some((p, id));
-                        self.local[c.seq.local[b] as usize][at] = Some((p, id));
+                        let b = (p / KV_BLOCK) as usize;
+                        self.put(p, [c.seq.global[b], c.seq.local[b]], Some((p, id)));
                     }
                     _ => {
                         return Err(Error::invalid(pick(
@@ -406,6 +497,7 @@ mod tests {
         vocab: 100,
         context: 600,
         max_batch: 8,
+        max_read: 300,
         max_picks: 4,
         max_seqs: 2,
         global_blocks: 4,
@@ -555,6 +647,63 @@ mod tests {
         m.copy_states(&[[1, 0]]).unwrap();
         assert_eq!(m.read(&at(2)).unwrap(), [5, 6]);
         assert!(m.copy_states(&[[0, 2]]).is_err());
+    }
+
+    #[test]
+    fn reads_write_as_they_go() {
+        let l = Limits {
+            states: 1,
+            saved_states: 1,
+            ..LIMITS
+        };
+        let mut m = MockBackend::new(
+            l,
+            Box::new(|h| h[h.len() - 1] + 1),
+            Box::new(|n| Duration::from_millis(n.into())),
+        );
+        m.copy_states(&[[NONE, 0]]).unwrap();
+        let ids: Vec<u32> = (0..280).map(|i| i % 90).collect();
+        let at = |length| SeqView {
+            global: &[3, 1],
+            local: &[0, 2],
+            length,
+            state: 0,
+        };
+        let part = |length, tokens, save| Commit {
+            seq: at(length),
+            tokens,
+            save,
+        };
+        let read = |m: &mut MockBackend, c: Commit| {
+            let p = [pick(0)];
+            m.submit_read(&Read {
+                seqs: &[c],
+                picks: &p,
+                masks: 0,
+            })
+        };
+        let save = Some(Save { at: 260, to: 1 });
+        let k = read(&mut m, part(0, &ids, save)).unwrap();
+        assert_eq!(m.wait(k).unwrap().outputs[0].token, 280 % 90);
+        assert!(m.commit(k, &[]).is_err(), "もう書いてある");
+        assert_eq!(m.read(&at(280)).unwrap(), ids);
+        assert_eq!((&m.batches[..], &m.reads[..]), (&[280][..], &[280][..]));
+        // 途中でやめると、状態と、その先の KV が壊れる。残した状態からはやり直せる
+        let k = read(&mut m, part(280, &[1, 2], None)).unwrap();
+        m.interrupter().interrupt();
+        assert!(matches!(m.wait(k), Err(Error::Cancelled)));
+        assert!(m.read(&at(280)).is_err());
+        m.copy_states(&[[1, 0]]).unwrap();
+        assert_eq!(m.read(&at(260)).unwrap(), ids[..260]);
+        for bad in [
+            part(260, &[][..], None),
+            part(260, &[0; 301], None),
+            part(260, &[100], None),
+            part(500, &[1; 20], None),
+            part(260, &[1], Some(Save { at: 2, to: 1 })),
+        ] {
+            assert!(matches!(read(&mut m, bad), Err(Error::Invalid(_))));
+        }
     }
 
     #[test]

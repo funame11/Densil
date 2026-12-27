@@ -266,6 +266,14 @@ Requests always share the same step, and so one read of the weights. Each gets f
 
 Long inputs are also cut into pieces that share steps. The cost model chooses their length so that other requests are not kept waiting too long.
 
+**When no request is generating, input is read up to 256 tokens at a time.** A step holds at most 64 tokens and reads all the weights in RAM again each time, so RAM bandwidth limits long inputs. Reading at once works differently:
+
+- FFN layers that are not in VRAM all go to the GPU instead of being computed on the CPU and the integrated GPU. Sending the weights once takes the same time however many tokens there are, so more tokens mean less transfer for each. At 256 tokens, the GPU computation takes longer than the transfer.
+- Attention runs on 64 tokens or fewer at a time and writes to the KV cache and the linear attention states as it goes. Only input that is already fixed is read, so nothing needs to be rolled back. Stopping midway corrupts them, so the request goes back to the front of the queue and is read again.
+- The result matches computing in steps, bit for bit. Where steps are expected to be faster, as for short inputs, they are used instead. The estimate is corrected by measurement, as for steps.
+
+While a request is generating, input still shares its steps, to keep the gap between its tokens under 600 ms.
+
 ### 6.6 KV cache
 
 - All layers use blocks of 256 positions. The 13 global layers use Q8, the 39 local layers f16.

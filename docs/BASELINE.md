@@ -65,6 +65,30 @@ With this PC limited to resemble weaker ones:
 - In 134 runs, the output for the same question was identical under every setting.
 - When speeds learned in the previous run are carried over, the error in predicting the first 20 steps became smaller in all 10 pairs across 4 models (8.1% → 5.1% on average).
 
+### Speed of reading input
+
+Measured on 2026-12-28, before (0.2.0) and after the change that reads input many tokens at a time ([DESIGN.md](DESIGN.md#65-several-requests) 6.5). The other tables in this document predate it.
+
+Time to read a single input of 4,096 tokens (context 8,192; 2 runs before, 3–4 after):
+
+| Model | 0.2.0 | After | Ratio |
+|---|---|---|---|
+| Qwen3.8 27B IQ3_S | 62.8–64.4 s (64–65 tokens per second) | 21.5–21.9 s (187–190 tokens per second) | 2.9× |
+| Muse Glimmer 30B | 66.3–66.8 s (61–62 tokens per second) | 18.7–19.0 s (216–219 tokens per second) | 3.5× |
+
+The 8 prompts of `bench` (about 50–70 input tokens each), twice each, alternating the two versions. 48 output tokens for Qwen, 32 for Muse, GPU at 52–55 °C:
+
+| Model | Requests | TTFT 0.2.0 | After | Total with input 0.2.0 | After | Per request 0.2.0 | After |
+|---|---|---|---|---|---|---|---|
+| Qwen3.8 27B IQ3_S | 1 | 1.1 s | **0.6 s** | 15.0 | **17.7** | 23.1 | 23.3 |
+| Qwen3.8 27B IQ3_S | 4 | 4.2 s | **1.8 s** | 20.8 | **27.0** | **10.3** | 10.0 |
+| Muse Glimmer 30B | 1 | 2.9 s | **0.9 s** | 7.2 | **13.4** | 22.6 | 22.7 |
+
+- The tokens generated afterwards were the same before and after the change.
+- When reading 256 tokens at a time, the GPU computation (1.34 s for Qwen, 1.18 s for Muse) takes longer than the transfer (0.59 s and 0.79 s). Going faster now means shortening the GPU computation.
+- Input that arrives while another request is generating still shares its steps, 64 tokens or fewer at a time, so it is no faster than before.
+- The comparison with llama.cpp has not been repeated since the change.
+
 ## Qwen3.8 27B GSQ-RCO IQ3_XXS
 
 Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use the same GGUF for the main model, with every weight unchanged. The GPU peaked at 55–65 °C.
@@ -183,7 +207,7 @@ On 2026-12-24, only the conditions with speculation and 1 or 4 requests were mea
 
 ### Where Densil loses
 
-- **TTFT with several requests.** With 4 and 8 requests it is 0.8–6.8 seconds slower than llama.cpp. Densil reads at most 64 input tokens per step and also keeps the gap between tokens of running requests under 600 ms. These are probably the main causes, but they have not been measured separately.
+- **TTFT with several requests.** With 4 and 8 requests it is 0.8–6.8 seconds slower than llama.cpp. Densil reads at most 64 input tokens per step and also keeps the gap between tokens of running requests under 600 ms. These are probably the main causes, but they have not been measured separately. Densil has since started reading 256 tokens at a time when no request is generating ([measurements](#speed-of-reading-input)); the comparison with llama.cpp has not been repeated.
 - **Speculation makes 8 requests slower.** The drafter takes the VRAM of about 8 FFN layers, while each request gets few candidates and advances only 1.38 tokens per step. Densil now chooses by predicted speed and drops the drafter in this case ([measurements](#speed-with-automatic-settings)).
 
 ### When everything fits in VRAM

@@ -159,7 +159,7 @@ TEST(Formats, RamSideMatchesTheReference) {
   }
 }
 
-// NVIDIA GPU の行列積も、すべての形式で参照実装とビット単位で一致する。
+// NVIDIA GPU の行列積も、すべての形式で参照実装とビット単位で一致する。RAM 用に開いた並びも、トークンの一部だけの計算も同じ。
 TEST(Formats, GpuMatchesTheReference) {
   std::mt19937 rng(10);
   std::normal_distribution<float> n(0, 1);
@@ -177,6 +177,16 @@ TEST(Formats, GpuMatchesTheReference) {
     g.upload_matrix(Mat::at(m.raw().codes, 64, cols, enc), d, 0, pool);
     Mat view = d;
     view.rows = rows, view.factor = m.factor;
+    // RAM 用に開いてから、GPU 用の並びに変えたもの
+    const Enc open = ram_form(enc);
+    std::vector<uint8_t> flat(Mat::bytes(rows, cols, open));
+    uint8_t* const open_mem = g.alloc(Mat::bytes(96, cols, open));
+    Mat o = Mat::at(open_mem, 96, cols, open);
+    if (open != enc) {
+      to_ram_layout(m.raw(), 0, rows, Mat::at(flat.data(), rows, cols, open));
+      g.upload_matrix(Mat::at(flat.data(), rows, cols, open), o, 0, pool);
+    }
+    o.rows = rows, o.factor = m.factor;
     for (int T = 1; T <= 64; T += T < 18 ? 1 : 23) {
       const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8), tmp = g.share<float>(1);
       const auto q = g.share<int8_t>(size_t(cols) * T);
@@ -196,8 +206,21 @@ TEST(Formats, GpuMatchesTheReference) {
         for (int t = 0; t < T; ++t) wrong += out.host[size_t(r) * T + t] != want[t][r];
       EXPECT_EQ(wrong, 0) << "形式 " << uint32_t(enc) << " T=" << T << " " << out.host[0] << " " << want[0][0];
       if (wrong) break;
+      // トークン first から先だけを、別の幅の出力に書く
+      const int first = T / 3, count = T - first, stride = count + 2;
+      const auto part = g.share<float>(size_t(rows) * stride);
+      for (const Mat& w : {view, o}) {
+        if (w.codes == o.codes && open == enc) continue;
+        std::fill_n(part.host, size_t(rows) * stride, -7.f);
+        g.matmul(w, a, {first, count, T, stride}, part.dev);
+        g.sync();
+        for (int r = 0; r < rows; ++r)
+          for (int t = 0; t < stride; ++t) wrong += part.host[size_t(r) * stride + t] != (t < count ? want[first + t][r] : -7.f);
+        EXPECT_EQ(wrong, 0) << "形式 " << uint32_t(w.enc) << " T=" << T << " の一部";
+      }
+      if (wrong) break;
     }
-    g.free(mem);
+    g.free(mem), g.free(open_mem);
   }
 }
 

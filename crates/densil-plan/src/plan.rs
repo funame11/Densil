@@ -9,7 +9,7 @@
 
 use crate::calibrate::Calibration;
 use crate::cost::Prediction;
-use crate::layout::{Ffn, RING_SLOTS, Sizes};
+use crate::layout::{Ffn, MAX_READ, RING_SLOTS, Sizes};
 use crate::machine::Budget;
 use crate::timeline::{self, Step};
 use densil_core::{Error, Result, Shortage, pick, tr};
@@ -358,7 +358,8 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         p.predicted = p.predict(s, cal, r.tokens);
         Some(p)
     };
-    // 入力処理では、転送する層を増やせる。転送用の枠があるときの、最も速い分担で見込む
+    // 入力処理では、転送する層を増やせる。転送用の枠があれば、多くのトークンをまとめて読むこともできる。
+    // 最も速い方法で見込む
     let score = |p: &Plan| {
         let resident = p.count(Place::Resident);
         let others: Vec<&Ffn> = (s.ffn.iter().zip(&p.layers))
@@ -378,6 +379,13 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         };
         let most = if p.vram.ring > 0 { all } else { 0 };
         let fill = (0..=most).map(time).fold(f64::MAX, f64::min);
+        let read = cal.read(all * native + p.ram.attn, n);
+        let read = read.at(MAX_READ.into()) * PREFILL / f64::from(MAX_READ);
+        let fill = if most > 0 || all == 0 {
+            fill.min(read)
+        } else {
+            fill
+        };
         p.predicted.step_s + r.prefill * fill
     };
     let faster = |a: Plan, b: Plan| if score(&b) < score(&a) { b } else { a };

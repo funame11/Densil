@@ -13,7 +13,7 @@ use densil_engine::{
 };
 use densil_format::dnst::{Dnst, Draft, Index};
 use densil_plan::hardware::Power;
-use densil_plan::layout::{KV_BLOCK, MAX_BATCH};
+use densil_plan::layout::{KV_BLOCK, MAX_BATCH, MAX_READ};
 use densil_plan::speed::Known;
 use densil_plan::{
     Calibration, Learned, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, Speeds, plan,
@@ -278,7 +278,19 @@ impl Forecast {
     ) -> Result<Option<Self>> {
         // CPU だけのほうが速い PC もある
         let slower = v.speeds.points.iter().any(|p| p.cpu_only < 1.0);
-        let one = |igpu| Self::on(v, index, source, o, igpu);
+        let one = |igpu| {
+            let Some(f) = Self::on(v, index, source, o, igpu)? else {
+                return Ok(None);
+            };
+            if v.aim.is_some() {
+                return Ok(Some(f));
+            }
+            // 見込みで最も速いトークン数に合わせた配置のほうが、はっきり速い PC もある
+            let aim = Some(f.pace.tokens.into());
+            let again = Self::on(&View { aim, ..*v }, index, source, o, igpu);
+            let better = |g: &Self| g.pace.speed > 1.03 * f.pace.speed;
+            Ok::<_, Error>(Some(again.ok().flatten().filter(better).unwrap_or(f)))
+        };
         let mut f = one(!o.no_igpu)?;
         if slower && !o.no_igpu {
             f = f
@@ -392,8 +404,17 @@ impl Forecast {
 
     /// `sequences` 件を同時に進めるときの見込み。
     fn at(&self, sequences: u32, input: f64) -> Pace {
-        let steps = self.tuner().predict(MAX_BATCH);
-        choose::pace(&steps, self.method, self.draft_s, sequences, input)
+        let tuner = self.tuner();
+        let steps = tuner.predict(MAX_BATCH);
+        let mut times = StepTimes::new(steps.clone(), 0.0);
+        times.expect_read(tuner.predict_read());
+        let each = times.step(steps.len()) / steps.len() as f64;
+        // 送り先の枠がない配置では、まとめて読めない
+        let each = match self.plan.vram.ring {
+            0 if self.plan.count(Place::Ram) > 0 => each,
+            _ => each.min(times.read(MAX_READ as usize) / f64::from(MAX_READ)),
+        };
+        choose::pace(&steps, self.method, self.draft_s, sequences, input * each)
     }
 
     /// 選ぶときに比べる値。
@@ -482,6 +503,7 @@ impl Prepared {
                 .map_or(String::new(), |g| g.uuid.clone()),
             context: s.context,
             max_batch: MAX_BATCH.min(s.context),
+            max_read: 0,
             max_picks: s.picks,
             max_seqs: s.sequences,
             global_blocks: s.global_blocks,
@@ -522,6 +544,7 @@ impl Prepared {
                 .map_or(String::new(), |g| g.uuid.clone()),
             context: s.context,
             max_batch: MAX_BATCH.min(s.context),
+            max_read: MAX_READ,
             max_picks: s.picks,
             max_seqs: s.sequences,
             global_blocks: s.global_blocks,
@@ -544,7 +567,8 @@ impl Prepared {
             ..config
         };
         let tuner = self.tuner();
-        let times = StepTimes::new(tuner.predict(MAX_BATCH), self.draft_s);
+        let mut times = StepTimes::new(tuner.predict(MAX_BATCH), self.draft_s);
+        times.expect_read(tuner.predict_read());
         let mut sched = Scheduler::new(&engine, config, times);
         sched.tuner = Some(tuner);
         sched.small = small;
@@ -714,9 +738,10 @@ impl Runtime {
         };
         t.evict(layers);
         let ids: Vec<u32> = t.places().iter().map(|&p| p as u32).collect();
-        let times = t.predict(MAX_BATCH);
+        let (times, read) = (t.predict(MAX_BATCH), t.predict_read());
         self.engine.set_places(&ids)?;
         self.sched.times.replace(times);
+        self.sched.times.expect_read(read);
         Ok(())
     }
 

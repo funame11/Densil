@@ -1,13 +1,18 @@
 #pragma once
 #include "common.hpp"
 
-#include <cuda_runtime.h>
+typedef struct CUstream_st* cudaStream_t;
 
 namespace densil {
 
+// 計算するトークンの範囲。x は [群][stride][256] のうち first から count 個、結果は [行][out]。
+struct Span {
+  int first, count, stride, out;
+};
 // 行列積を投入して、すぐ戻る。計算できない形式なら false。投入の失敗は、呼び出し側が cudaGetLastError で調べる。
-bool matmul(cudaStream_t s, const Mat& m, const Act& x, int T, float* out);
-bool matmul_iq(cudaStream_t s, const Mat& m, const Act& x, int T, float* out);  // IQ 系だけ
-bool matmul_block(cudaStream_t s, const Mat& m, const Act& x, int T, float* out);  // 短いブロックの形式だけ
+bool matmul(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);
+bool matmul_iq(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);  // IQ 系だけ
+bool matmul_block(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);  // 短いブロックの形式だけ
+bool matmul_open(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);  // RAM 用に開いた並びだけ
 
 }  // namespace densil

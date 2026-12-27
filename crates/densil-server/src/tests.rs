@@ -98,6 +98,7 @@ impl Server {
             vocab: 261,
             context: 2048,
             max_batch: 64,
+            max_read: 0,
             max_picks: 32,
             max_seqs: 8,
             global_blocks: 64,

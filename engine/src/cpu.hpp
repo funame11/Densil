@@ -20,7 +20,7 @@ void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride);
 void cpu_pair_scores(const uint16_t* before, const uint16_t* const* after, int n, const float* gate, int rank, const float* bias, float* out);
 // ファイルの並びの行 [r0, r1) を、同じ行の RAM 用の並びへ書く。
 void to_ram_layout(const Mat& src, int r0, int r1, const Mat& dst);
-// ファイルの並びの行 [r0, r1) を、GPU 用の並びの行 r0 + at から先へ書く。r0 と at は 32 の倍数。r1 が端数なら、組の残りを 0 で埋める。
+// ファイルの並びか、RAM 用に開いた並びの行 [r0, r1) を、GPU 用の並びの行 r0 + at から先へ書く。r0 と at は 32 の倍数。r1 が端数なら、組の残りを 0 で埋める。
 void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at);
 
 }  // namespace densil

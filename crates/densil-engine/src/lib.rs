@@ -46,6 +46,17 @@ pub struct Commit<'a> {
     pub save: Option<Save>,
 }
 
+/// 系列の続きを、まとめて読む。ステップと違い、重みを 1 度読むだけで、より多くのトークンを進める。
+#[derive(Debug, Clone, Copy)]
+pub struct Read<'a> {
+    /// `tokens` は、続けて読むトークンの番号そのもの。
+    pub seqs: &'a [Commit<'a>],
+    /// `token` は `seqs` の添字(昇順)で、その系列の最後のトークンの次を選ぶ。
+    pub picks: &'a [Pick],
+    /// 1 以上なら、抽選の前に [`Backend::set_mask`] を待つ。
+    pub masks: u32,
+}
+
 /// 採用した枝の途中の状態を、RAM に残す指示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Save {
@@ -102,6 +113,8 @@ pub struct Limits {
     pub vocab: u32,
     pub context: u32,
     pub max_batch: u32,
+    /// [`Backend::submit_read`] で 1 度に読むトークン数の上限。0 なら使えない。
+    pub max_read: u32,
     pub max_picks: u32,
     pub max_seqs: u32,
     pub global_blocks: u32,
@@ -132,10 +145,13 @@ pub trait Interrupt: Send + Sync {
 /// 1 ステップずつ計算する装置。投入と完了待ちを分け、間に文法マスクを渡せる。
 ///
 /// 系列の管理は呼び出し側が行い、装置はブロックの中身だけを持つ。ステップは KV を変えず、
-/// [`Backend::commit`] で採用したトークンだけを書く。
+/// [`Backend::commit`] で採用したトークンだけを書く。まとめて読むときだけは、計算しながら書く。
 pub trait Backend {
     fn limits(&self) -> Limits;
     fn submit(&mut self, step: &Step) -> Result<Ticket>;
+    /// 続きをまとめて読む。終われば記録も済んでいるので、[`Backend::commit`] は呼ばない。途中でやめるか
+    /// 失敗したら、読んでいた系列は続けられない。それまでの長さの KV だけは残る。
+    fn submit_read(&mut self, read: &Read) -> Result<Ticket>;
     /// 選んでよいトークンのビット列を、マスクの番号順に続けて渡す。1 つの長さは `vocab.div_ceil(32)`。
     fn set_mask(&mut self, ticket: Ticket, bits: &[u32]) -> Result<()>;
     /// 途中でやめた場合は [`Error::Cancelled`]。
@@ -272,19 +288,55 @@ fn check(step: &Step, l: Limits) -> Result<()> {
         }
         position.push(p);
     }
-    let ordered = step.picks.windows(2).all(|w| w[0].token < w[1].token);
-    let inside = step.picks.last().is_none_or(|p| (p.token as usize) < n);
-    if !ordered || !inside || step.picks.len() > l.max_picks as usize {
+    check_picks(step.picks, n, step.masks, l)
+}
+
+/// まとめて読めるかを確かめる。
+fn check_read(r: &Read, l: Limits) -> Result<()> {
+    let n: usize = r.seqs.iter().map(|c| c.tokens.len()).sum();
+    if r.seqs.iter().any(|c| c.tokens.is_empty()) || n == 0 || n > l.max_read as usize {
+        return Err(Error::invalid(tr!(
+            "{n} tokens to read at once (must be 1 to {})",
+            "まとめて読むトークン数 {n}(1〜{})",
+            l.max_read
+        )));
+    }
+    if r.seqs.len() > l.max_seqs as usize {
+        return Err(Error::invalid(tr!(
+            "{} sequences (must be 1 to {})",
+            "系列の数 {}(1〜{})",
+            r.seqs.len(),
+            l.max_seqs
+        )));
+    }
+    for c in r.seqs {
+        check_commit(c, l)?;
+        if let Some(t) = c.tokens.iter().find(|&&t| t >= l.vocab) {
+            return Err(Error::invalid(tr!(
+                "token {t} is outside the vocabulary",
+                "トークン {t} は語彙の範囲外です"
+            )));
+        }
+    }
+    check_picks(r.picks, r.seqs.len(), r.masks, l)
+}
+
+/// `n` 個の位置から選ぶ指示を確かめる。
+fn check_picks(picks: &[Pick], n: usize, masks: u32, l: Limits) -> Result<()> {
+    let no = |m: String| Err(Error::Invalid(m));
+    let ordered = picks.windows(2).all(|w| w[0].token < w[1].token);
+    let inside = picks.last().is_none_or(|p| (p.token as usize) < n);
+    if !ordered || !inside || picks.len() > l.max_picks as usize {
         return no(pick(
             "positions for choosing the next token",
             "次のトークンを選ぶ位置",
         )
         .into());
     }
-    if step.masks as usize > step.picks.len() {
+    if masks as usize > picks.len() {
         return no(pick("number of masks", "マスクの数").into());
     }
-    for p in step.picks {
+    for p in picks {
         let s = &p.sampling;
         let ok = s.temperature >= 0.0
             && s.temperature.is_finite()
@@ -300,7 +352,7 @@ fn check(step: &Step, l: Limits) -> Result<()> {
                 s.min_p
             ));
         }
-        if p.mask != NONE && p.mask >= step.masks {
+        if p.mask != NONE && p.mask >= masks {
             return no(tr!("mask number {}", "マスクの番号 {}", p.mask));
         }
     }
