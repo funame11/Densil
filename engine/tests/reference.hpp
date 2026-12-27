@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace ref {
@@ -38,6 +39,24 @@ struct Weights {
 using densil::GROUP;
 using densil::Mat;
 using Vec = std::vector<float>;
+
+// 系列の続きをまとめて読み、系列ごとに、最後のトークンの次のロジットを返す。
+inline Vec read(densil_engine* e, const std::vector<densil_commit>& seqs, size_t vocab) {
+  const auto ok = [](densil_status s) {
+    if (s) throw std::runtime_error(densil_last_error());
+  };
+  std::vector<densil_pick> picks;
+  for (uint32_t i = 0; i < seqs.size(); ++i) picks.push_back({i, DENSIL_NONE, {0, 0, 1, 0, 0}});
+  const densil_read r{seqs.data(), picks.data(), uint32_t(seqs.size()), uint32_t(picks.size()), 0, DENSIL_STEP_LOGITS};
+  uint64_t t = 0;
+  ok(densil_read_submit(e, &r, &t));
+  std::vector<densil_output> out(seqs.size());
+  Vec l(seqs.size() * vocab);
+  ok(densil_step_wait(e, t, out.data(), l.data()));
+  for (size_t i = 0; i < out.size(); ++i)
+    if (l[i * vocab + out[i].token] != *std::max_element(&l[i * vocab], &l[i * vocab] + vocab)) throw std::runtime_error("the choice is not the largest logit");
+  return l;
+}
 
 inline float half_to_float(uint16_t h) {
   const int e = h >> 10 & 31, m = h & 1023;

@@ -217,6 +217,7 @@ impl Bench {
             gpu: m.gpu.as_ref().map_or(String::new(), |g| g.uuid.clone()),
             context: 256,
             max_batch: 64,
+            max_read: 0,
             max_picks: 1,
             max_seqs: 1,
             global_blocks: 1,

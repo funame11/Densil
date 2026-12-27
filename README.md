@@ -107,7 +107,7 @@ All of these use speculative decoding. Densil uses DFlash-2. llama.cpp uses DFla
 
 **Where Densil is weak**
 
-- **Long inputs are slow to read**, at about 40–50 tokens per second. A document of a few thousand tokens takes one to two minutes.
+- **Long inputs take a while to read**, at about 190–220 tokens per second. A document of 4,000 tokens takes about 20 seconds, and longer while another request is generating.
 - **With about 8 requests at once on Muse Glimmer**, the first token takes longer than with llama.cpp.
 - **Under sustained load**, a hot laptop runs 10–20% slower.
 

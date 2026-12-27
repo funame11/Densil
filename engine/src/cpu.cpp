@@ -480,10 +480,38 @@ void to_ram_layout(const Mat& src, int r0, int r1, const Mat& dst) {
   open_blocks(src.enc, src.codes + r0 * G * from, size_t(r1 - r0) * G, dst.codes + r0 * G * Mat::parts(dst.enc).codes, dst.aux + r0 * G * Mat::parts(dst.enc).aux);
 }
 
+// RAM 用の並びの 32 行を、GPU 用の並びに変える。入力をまとめて読むときは、これを PCIe の速さより速く続ける必要がある。
+// 書いた後は CPU から読まないので、キャッシュを通さずに書く。
+static void interleave(const Mat& src, size_t row, const Mat& dst, size_t to) {
+  const Mat::Parts z = Mat::parts(src.enc);
+  const bool block = src.enc == Enc::Q4K;  // 係数 16 バイトの後に、値が続く
+  const size_t G = size_t(src.groups()), step = block ? z.all() : z.codes, line = G * step;
+  const uint8_t* const from = src.codes + row * line + (block ? 16 : 0);
+  uint8_t* out = dst.codes + to * G * z.codes;
+  for (size_t at = 0; at < line; at += step)
+    for (size_t u = at; u < at + z.codes; u += 16)
+      for (size_t r = 0; r < 32; r += 2, out += 32) {
+        const uint8_t* const p = from + r * line + u;
+        _mm_prefetch(reinterpret_cast<const char*>(p + 256), _MM_HINT_T0), _mm_prefetch(reinterpret_cast<const char*>(p + line + 256), _MM_HINT_T0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out), _mm256_loadu2_m128i(reinterpret_cast<const __m128i*>(p + line), reinterpret_cast<const __m128i*>(p)));
+      }
+  const auto rest = [&](const uint8_t* p, size_t every, uint8_t* q, size_t n) {
+    for (size_t g = 0; n && g < G; ++g)
+      for (size_t r = 0; r < 32; ++r, q += n) std::memcpy(q, p + ((row + r) * G + g) * every, n);
+  };
+  rest(block ? src.codes : src.aux, block ? step : z.aux, dst.aux + to * G * z.aux, z.aux);
+  rest(src.mul, z.mul, dst.mul + to * G * z.mul, z.mul);
+}
+
 void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
   const Mat::Parts z = Mat::parts(src.enc);
   const int G = src.groups(), units = int(z.codes / 16);
-  for (int b = r0 / 32; b * 32 < r1; ++b)
+  const bool flat = opened(src.enc) || ram_form(src.enc) == src.enc;  // RAM 用の並びでもあるか
+  for (int b = r0 / 32; b * 32 < r1; ++b) {
+    if (flat && b * 32 + 32 <= r1) {
+      interleave(src, size_t(b) * 32, dst, size_t(b * 32 + at));
+      continue;
+    }
     for (int g = 0; g < G; ++g) {
       const size_t d = size_t(b + at / 32) * G + g;
       for (int r = 0; r < 32; ++r) {
@@ -498,12 +526,14 @@ void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
         const size_t s = size_t(b * 32 + r) * G + g;
         uint8_t block[512];
         const uint8_t *codes = block, *a = block + z.codes, *m = a + z.aux;
-        if (src.enc == Enc::Int4) codes = src.codes + s * z.codes, a = src.aux + s * z.aux, m = src.mul + s * z.mul;
+        if (src.enc == Enc::Int4 || opened(src.enc)) codes = src.codes + s * z.codes, a = src.aux + s * z.aux, m = src.mul + s * z.mul;
         else gpu_block(src.enc, src.codes + s * z.all(), block);
         for (int u = 0; u < units; ++u) std::memcpy(unit(u), codes + u * 16, 16);
         std::memcpy(aux, a, z.aux), std::memcpy(mul, m, z.mul);
       }
     }
+  }
+  _mm_sfence();
 }
 
 }  // namespace densil

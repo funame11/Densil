@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/ABI.md">日本語</a></sub>
 
-# C ABI v9
+# C ABI v10
 
 The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). The types and functions are declared in `engine/include/densil_abi.h`; this document sets the rules for using them.
 
@@ -68,11 +68,11 @@ Only Rust reads `.dnst`. The engine never touches files.
 1. `create`
 2. For each tensor: `tensor_begin` → write → `tensor_commit`. Any order; each tensor exactly once
 3. `ready`
-4. For each step: `submit` → (`mask`, if `n_masks` is 1 or more) → `wait` → (`commit`, to keep results in the KV cache)
+4. For each step: `submit` → (`mask`, if `n_masks` is 1 or more) → `wait` → (`commit`, to keep results in the KV cache). Long inputs can use `read_submit` → (`mask`) → `wait` instead
 5. Between steps, as needed: `draft_run`, `kv_copy`, `set_places`
 6. `destroy`, at any time. It waits for a submitted step to finish
 
-Only one step can be submitted at a time. Calling in the wrong order returns `DENSIL_INVALID` and changes nothing.
+Only one step or `read_submit` can be submitted at a time. Calling in the wrong order returns `DENSIL_INVALID` and changes nothing.
 
 ## KV cache and sequences
 
@@ -101,6 +101,16 @@ Instead of KV, layers where `densil_layer.linear` is 1 keep a state whose size d
 - The random number used for sampling depends only on `seed` and the position of the token being chosen ([NUMERICS.md](NUMERICS.md)).
 - `mask` may arrive while the step is running. The engine waits for it just before sampling.
 - `cancel` skips the remaining layers and any transfers not yet submitted, and `wait` returns `DENSIL_CANCELLED`. The KV cache is unchanged.
+
+## Reading many tokens at once
+
+`read_submit` advances inputs by up to `max_read` tokens for one read of the weights. That is more than a step can hold (`max_batch`), so long inputs are read quickly even when the model does not fit in VRAM.
+
+- It takes only consecutive tokens for each sequence, not a tree. `token` in `picks` is an index into `seqs`, and picks what follows the last token of that sequence.
+- **Unlike a step, it writes to the KV cache and the states as it goes.** Do not call `commit`. `save_at` and `save_to` mean the same as in `commit`.
+- After `cancel` or a failure, the states of the sequences being read, their KV cache from `length` on, and the `save_to` states are corrupted. The KV cache before `length` is unchanged. Models with states have to start again from a saved state or the initial one.
+- The result matches computing the same tokens in steps, bit for bit.
+- Every FFN layer that is not in VRAM is sent to the GPU, whatever its place. A layout whose transfer buffer cannot hold the weights in small pieces cannot use this; `densil_info.max_read` is then 0.
 
 ## Drafting
 

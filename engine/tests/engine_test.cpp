@@ -239,7 +239,7 @@ struct Handle {
     const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS, DENSIL_DRAFT_DFLASH2, 0};
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
-    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu;
+    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu, c.max_read = 256;
     c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP;
     c.features = DENSIL_MODEL_EMBED_NORM | DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM | DENSIL_MODEL_POST_NORM;
     c.vram_budget = o.vram, c.pinned_budget = o.pinned, c.layers = ls.data(), c.draft = o.draft ? &d : nullptr;
@@ -304,6 +304,19 @@ struct Handle {
     for (size_t i = 0; i < seqs.size(); ++i) grow(seqs[i], seqs[i].length + uint32_t(taken[i].size())), c.push_back({seqs[i].view(), taken[i].data(), uint32_t(taken[i].size()), 0, DENSIL_NONE, 0});
     ok(densil_step_commit(e, t, c.data(), uint32_t(c.size())));
     for (size_t i = 0; i < seqs.size(); ++i) seqs[i].length += uint32_t(taken[i].size());
+  }
+
+  // 系列ごとの続きをまとめて読み、最後のトークンの次のロジットを返す
+  ref::Vec read(std::vector<Seq>& seqs, const std::vector<std::vector<uint32_t>>& next) {
+    std::vector<densil_commit> c;
+    for (size_t i = 0; i < seqs.size(); ++i) grow(seqs[i], seqs[i].length + uint32_t(next[i].size())), c.push_back({seqs[i].view(), next[i].data(), uint32_t(next[i].size()), 0, DENSIL_NONE, 0});
+    for (size_t i = 0; i < seqs.size(); ++i) seqs[i].length += uint32_t(next[i].size());
+    return ref::read(e, c, V);
+  }
+  uint32_t max_read() const {
+    densil_info i;
+    ok(densil_engine_info(e, &i));
+    return i.max_read;
   }
 
   // tokens の続きを counts の長さずつに分けて計算し、全位置のロジットを返す。
@@ -524,6 +537,152 @@ TEST(Engine, PrefillWithoutOutputs) {
     h.commit(k, qs, {taken});
   }
   EXPECT_TRUE(equal(h.run(qs[0], t, {16}), part(want, 384, 16)));
+}
+
+// まとめて読んでも、1 ステップずつ進めたときと、ロジットも、後の計算も、ドラフトも、ビット単位で同じ。
+TEST(Read, MatchesSteps) {
+  const auto t = text(760);
+  for (const int format : {0, 1, 2}) {
+    Handle plain("GGGG", {.draft = true, .format = format});
+    Seq all;
+    const auto want = plain.run(all, t, {16});
+    const auto drafts = plain.draft({all}, {5});
+    for (const char* places : {"GGGG", "SSSS", "GSRG", "RSSR", "srGs", "rrrr", "grrR"}) {
+      Handle h(places, {.draft = true, .format = format});
+      ASSERT_EQ(h.max_read(), 256u) << places;
+      std::vector<Seq> q(1);
+      for (uint32_t n : {256u, 1u, 100u, 0u, 63u, 200u}) {  // 0 は、間に挟む通常のステップ
+        const uint32_t p = q[0].length;
+        if (n) {
+          EXPECT_TRUE(equal(h.read(q, {{t.begin() + p, t.begin() + p + n}}), part(want, p + n - 1, 1))) << places << " 形式 " << format << " 位置 " << p << " から " << n;
+        } else {
+          EXPECT_TRUE(equal(h.run(q[0], {t.begin(), t.begin() + p + 37}, {16, 5}), part(want, p, 37))) << places << " 形式 " << format;
+        }
+      }
+      const uint32_t p = q[0].length;
+      EXPECT_TRUE(equal(h.run(q[0], t, {9}), part(want, p, t.size() - p))) << places << " 形式 " << format << " 続き";
+      EXPECT_TRUE(h.draft(q, {5}) == drafts) << places << " 形式 " << format;
+    }
+  }
+}
+
+TEST(Read, SequencesDoNotAffectEachOther) {
+  Handle h("GSRG", {.draft = true});
+  std::vector<std::vector<uint32_t>> t;
+  std::vector<ref::Vec> want;
+  std::vector<std::pair<std::vector<uint32_t>, ref::Vec>> drafts;
+  for (int i = 0; i < 3; ++i) {
+    t.push_back(text(150 + 170 * i, 20 + unsigned(i)));
+    Seq q;
+    want.push_back(h.run(q, t.back(), {16})), drafts.push_back(h.draft({q}, {7}));
+  }
+  std::vector<Seq> qs(3);
+  std::mt19937 r(4);
+  while (true) {
+    std::vector<Seq> now;
+    std::vector<size_t> who;
+    std::vector<std::vector<uint32_t>> next;
+    uint32_t room = 256;
+    for (size_t i = 0; i < 3; ++i) {
+      const uint32_t p = qs[i].length, n = std::min({uint32_t(t[i].size()) - p, uint32_t(r() % 130), room});
+      if (n) now.push_back(qs[i]), who.push_back(i), next.emplace_back(t[i].begin() + p, t[i].begin() + p + n), room -= n;
+    }
+    if (!now.empty()) {
+      const auto l = h.read(now, next);
+      for (size_t k = 0; k < now.size(); ++k) {
+        qs[who[k]] = now[k];
+        EXPECT_TRUE(equal(part(l, k, 1), part(want[who[k]], now[k].length - 1, 1))) << who[k];
+      }
+    }
+    if (std::all_of(qs.begin(), qs.end(), [&](const Seq& q) { return q.length == t[size_t(&q - qs.data())].size(); })) break;
+  }
+  for (size_t i = 0; i < 3; ++i) EXPECT_TRUE(h.draft({qs[i]}, {7}) == drafts[i]) << i;
+}
+
+// 担当を変えた後でも読める。常駐を増やして転送用の領域だけが残っても、減らしても同じ。
+TEST(Read, FollowsPlacesAndIsCounted) {
+  const auto t = text(700);
+  const auto want = Handle("GGGG").run(t, {16});
+  Handle h("GGSR", {.movable = true});
+  std::vector<Seq> q(1);
+  for (const char* places : {"GRSR", "SSSS", "RRRR", "GGGG", "RGRG"}) {
+    h.place_all(places);
+    const uint32_t p = q[0].length;
+    EXPECT_TRUE(equal(h.read(q, {{t.begin() + p, t.begin() + p + 130}}), part(want, p + 129, 1))) << places;
+  }
+  densil_stats s;
+  Handle::ok(densil_engine_stats(h.e, &s));
+  const size_t layer = 2 * Mat::bytes(FF, D) + Mat::bytes(D, FF);
+  EXPECT_EQ(s.steps, 5u);
+  EXPECT_EQ(s.tokens, 650u);
+  EXPECT_EQ(s.resident_bytes + s.streamed_bytes, 20 * layer);
+  EXPECT_EQ(s.ram_bytes, 0u);
+  EXPECT_GE(s.copy_bytes, s.streamed_bytes);
+}
+
+// 途中でやめても、それまでの列は壊れない。
+TEST(Read, CancelledReadsKeepWhatWasConfirmed) {
+  Handle h("SRsG", {.draft = true});
+  const auto t = text(500);
+  Seq whole;
+  const auto want = h.run(whole, t, {16});
+  const auto drafts = h.draft({whole}, {3});
+  std::vector<Seq> q(1);
+  int cancelled = 0;
+  for (uint32_t end = 25; end <= t.size(); end += 25) {
+    Seq more = q[0];
+    const auto wrong = text(200, end);
+    h.grow(q[0], std::min<uint32_t>(CONTEXT, q[0].length + 200)), more = q[0];
+    const densil_commit c{more.view(), wrong.data(), 200, 0, DENSIL_NONE, 0};
+    const densil_read r{&c, nullptr, 1, 0, 0, 0};
+    uint64_t k = 0;
+    Handle::ok(densil_read_submit(h.e, &r, &k));
+    for (const auto t0 = Clock::now(); ns(t0, Clock::now()) < end * 4000ull;) {}  // 0.1〜2 ミリ秒
+    Handle::ok(densil_step_cancel(h.e, k));
+    const auto s = densil_step_wait(h.e, k, nullptr, nullptr);
+    ASSERT_TRUE(s == DENSIL_OK || s == DENSIL_CANCELLED) << densil_last_error();
+    cancelled += s == DENSIL_CANCELLED;
+    const uint32_t p = q[0].length;
+    if (end % 2) {
+      EXPECT_TRUE(equal(h.read(q, {{t.begin() + p, t.begin() + end}}), part(want, end - 1, 1))) << end;
+    } else {
+      EXPECT_TRUE(equal(h.run(q[0], {t.begin(), t.begin() + end}, {16}), part(want, p, end - p))) << end;
+    }
+  }
+  EXPECT_GT(cancelled, 0);
+  EXPECT_TRUE(h.draft(q, {3}) == drafts);
+}
+
+TEST(Read, MasksAndMistakes) {
+  Handle h("GRSG");
+  Seq q;
+  h.grow(q, 300);
+  const auto t = text(300);
+  uint64_t k = 0;
+  const auto submit = [&](densil_seq s, uint32_t n, std::vector<densil_pick> picks = {}, uint32_t masks = 0, uint32_t save_to = DENSIL_NONE) {
+    const densil_commit c{s, t.data(), n, 0, save_to, 0};
+    const densil_read r{&c, picks.data(), 1, uint32_t(picks.size()), masks, 0};
+    return densil_read_submit(h.e, &r, &k);
+  };
+  const densil_sampling p{9, 1, 1, 0, 0};
+  std::vector<uint32_t> bits(V / 32);
+  bits[2] = 1 << 5;
+  densil_output o;
+  Handle::ok(submit(q.view(), 200, {{0, 0, p}}, 1));
+  Handle::ok(densil_step_mask(h.e, k, bits.data(), V / 32));
+  Handle::ok(densil_step_wait(h.e, k, &o, nullptr));
+  EXPECT_EQ(o.token, 69u);
+  const densil_commit c{q.view(), t.data(), 1, 0, DENSIL_NONE, 0};
+  EXPECT_EQ(densil_step_commit(h.e, k, &c, 1), DENSIL_INVALID) << "読んだ分は、もう確定している";
+  EXPECT_EQ(submit(q.view(), 0), DENSIL_INVALID) << "空";
+  EXPECT_EQ(submit(q.view(), 257), DENSIL_INVALID) << "上限を超える";
+  EXPECT_EQ(submit({q.g.data(), q.l.data(), 1, 200, 0, 0}, 100), DENSIL_INVALID) << "表が短い";
+  EXPECT_EQ(submit(q.view(), 10, {{1, DENSIL_NONE, p}}), DENSIL_INVALID) << "ない系列を選ぶ";
+  EXPECT_EQ(submit(q.view(), 10, {}, 0, 0), DENSIL_INVALID) << "ない状態に残す";
+  Handle still("RRRR");
+  EXPECT_EQ(still.max_read(), 0u) << "転送用の領域がない";
+  const densil_read r{&c, nullptr, 1, 0, 0, 0};
+  EXPECT_EQ(densil_read_submit(still.e, &r, &k), DENSIL_UNSUPPORTED);
 }
 
 TEST(Engine, MasksArriveDuringTheStep) {

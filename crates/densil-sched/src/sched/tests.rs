@@ -12,6 +12,7 @@ fn limits(context: u32, blocks: u32) -> Limits {
         vocab: VOCAB,
         context,
         max_batch: 64,
+        max_read: 256,
         max_picks: 32,
         max_seqs: 8,
         global_blocks: blocks,
@@ -387,6 +388,114 @@ fn long_prompts_do_not_stall_others() {
         assert!(track.is_none_or(|x| x.track.len() >= 4 * (steps - 1)));
         w.finish();
     }
+}
+
+fn long_prompt(seed: u32, n: u32) -> Vec<u32> {
+    (0..n).map(|i| (seed * 13 + i / 3) % 499).collect()
+}
+
+/// 長い入力はまとめて読む。読まない設定と同じ答えを、より早く返す。
+#[test]
+fn long_prompts_are_read_at_once() {
+    let run = |read, states: Option<u32>| {
+        let c = Config {
+            max_active: 2,
+            read,
+            ..Config::default()
+        };
+        let l = limits(4096, 64);
+        let mut w = World::with(states.map_or(l, |n| linear(l, n)), c, hashed);
+        let requests = [(1, 1000), (2, 700)].map(|(s, n)| request(long_prompt(s, n), 20));
+        let ids = requests.each_ref().map(|r| w.s.submit(r.clone()).unwrap());
+        w.finish();
+        for (r, id) in requests.iter().zip(&ids) {
+            let want = expected(r, 4096, None);
+            assert_eq!((&w.out[id], w.done[id].stop), (&want.0, want.1));
+        }
+        w.s.forget();
+        assert_eq!(w.s.kv_used(), (0, 0));
+        (w.b.reads.clone(), w.b.now())
+    };
+    for states in [None, Some(0), Some(4)] {
+        let (reads, fast) = run(true, states);
+        assert!(reads.contains(&256), "{reads:?}");
+        assert!(reads.iter().all(|&n| n <= 256));
+        let (none, slow) = run(false, states);
+        assert!(none.is_empty());
+        assert!(fast < slow, "{fast:?} / {slow:?}");
+    }
+}
+
+/// マスクを求められたときに、1 度だけ計算をやめさせる制約。
+struct Stopper(Picky, Option<Arc<dyn Interrupt>>);
+
+impl Constraint for Stopper {
+    fn push(&mut self, token: u32) -> Result<bool> {
+        self.0.push(token)
+    }
+    fn pop(&mut self, n: usize) -> Result<()> {
+        self.0.pop(n)
+    }
+    fn mask(&mut self, out: &mut [u32]) -> Result<()> {
+        if let Some(i) = self.1.take() {
+            i.interrupt();
+        }
+        self.0.mask(out)
+    }
+}
+
+/// 読んでいる途中でやめると、KV と状態が壊れる。初めからやり直して、同じ答えを返す。
+#[test]
+fn an_interrupted_read_starts_over() {
+    for states in [None, Some(0), Some(4)] {
+        let c = Config {
+            max_active: 2,
+            ..Config::default()
+        };
+        let l = limits(4096, 64);
+        let mut w = World::with(states.map_or(l, |n| linear(l, n)), c, hashed);
+        // 1 度に両方を読み終える長さにして、もう一方も巻き込む
+        let (a, b) = (
+            request(long_prompt(1, 120), 10),
+            request(long_prompt(2, 100), 10),
+        );
+        let picky = Picky::new(usize::MAX);
+        let want = [
+            expected(&a, 4096, Some(picky.clone())),
+            expected(&b, 4096, None),
+        ];
+        let rule = Stopper(picky, Some(w.b.interrupter()));
+        let ids = [
+            w.s.submit_with(a, Some(Box::new(rule))).unwrap(),
+            w.s.submit(b).unwrap(),
+        ];
+        w.step();
+        assert_eq!(w.b.reads, [220], "{states:?}");
+        assert!(w.out.is_empty() && w.done.is_empty());
+        assert!(w.s.active.is_empty(), "待ち行列へ戻る");
+        w.finish();
+        assert_eq!(w.b.reads, [220, 220]);
+        for (id, want) in ids.iter().zip(&want) {
+            assert_eq!((&w.out[id], w.done[id].stop), (&want.0, want.1));
+        }
+        w.s.forget();
+        assert_eq!(w.s.kv_used(), (0, 0));
+    }
+}
+
+/// 取り消されたら、入力の続きは読まない。
+#[test]
+fn cancelling_stops_reading_the_rest() {
+    let mut w = World::new(2, Speculation::Auto);
+    let id = w.s.submit(request(long_prompt(1, 2000), 10)).unwrap();
+    w.step();
+    assert_eq!(w.b.reads, [256]);
+    w.s.canceller().cancel(id);
+    w.step();
+    assert_eq!(w.done[&id].stop, Stop::Cancelled);
+    assert_eq!(w.b.reads, [256], "続きは読まない");
+    w.s.forget();
+    assert_eq!(w.s.kv_used(), (0, 0));
 }
 
 #[test]

@@ -65,6 +65,7 @@ class Engine {
   void ready();
 
   uint64_t submit(const densil_step& s);
+  uint64_t submit_read(const densil_read& r);
   void mask(uint64_t ticket, const uint32_t* bits, uint32_t words);
   void cancel(uint64_t ticket);
   void wait(uint64_t ticket, densil_output* out, float* logits);
@@ -117,9 +118,16 @@ class Engine {
     bool local = false;
   };
   using Id = std::array<uint32_t, 3>;  // {draft, layer, kind}
+  // まとめて読むときに、Attention を続けて計算する範囲。1 つの系列の続き
+  struct Span64 {
+    int first, count;
+    uint32_t state, block;        // 状態の番号と、最後のトークンが入るグローバル層のブロック
+    uint32_t save = DENSIL_NONE;  // ここまで進めた状態の写し先
+  };
   struct Job {
     std::vector<uint32_t> tokens, seqs, parents, positions, picks;
     uint32_t flags = 0, masks = 0;
+    std::vector<Span64> spans;  // まとめて読むときだけ
   };
   // CPU で書いた Batch と表を、GPU へ写して使うための領域
   struct RefBuf {
@@ -130,11 +138,22 @@ class Engine {
 
   void loop();
   void step(const Job& j);
+  void read(const Job& j);
+  void embed(const Job& j);  // 入力の埋め込みと、位置で決まる値を、CPU で求める
   void matmul(const Stack& m, uint8_t* p, int T, float* out) { matmul(m, p, T, out, 0, m.rows); }
-  void matmul(const Stack& m, uint8_t* p, int T, float* out, int from, int rows);  // 行 [from, from + rows) だけ
+  void matmul(const Stack& m, uint8_t* p, int T, float* out, int from, int rows) { matmul(m, p, x_, {0, T, T, T}, out, from, rows); }  // 行 [from, from + rows) だけ
+  void matmul(const Stack& m, uint8_t* p, const Act& x, const Span& t, float* out, int from, int rows);
+  // x のうち t の範囲のトークンについて、Attention の結果を [D][t.out] の out に書く。y は途中の入力の置き場所
+  void attention(const Layer& l, uint8_t* p, const Refs& r, int seqs, const Act& x, const Span& t, const Act& y, float* out);
   void gpu_ffn_step(const Block& f, uint8_t* p, int ff, int T);
   void ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point start);
+  void read_ffn(Layer& l, int T, densil_stats& s);
   void finish(const Job& j, const Gpu::Vec& last);
+  void choose(const Job& j);  // x_ から、次のトークンを選ぶ
+  void read_draft(const Job& j, const std::vector<Refs>& refs);
+  size_t carve(size_t T, size_t O, size_t widest, size_t attn, bool sub);
+  bool can_read(const densil_config& c) const;
+  void record(const densil_stats& s, int T, Clock::time_point start);
   void check_alive() const;
   void check_idle() const;
   void check_seq(const densil_seq& s, uint32_t length) const;
@@ -143,14 +162,21 @@ class Engine {
   Refs send(const RefBuf& buf, uint32_t n_seqs);
   // dims 要素を回す表の、t 番目のトークンの分。factors があれば、周波数をその値で割る。余弦と正弦には scale を掛ける
   static void fill_rope(float* out, int t, uint32_t position, double theta, int dims, const float* factors = nullptr, double scale = 1);
+  uint8_t* state_at(uint32_t i);  // 番号は、VRAM の枠、RAM の領域の順
   void move_state(uint32_t from, uint32_t to);
+  void check_save(const densil_commit& c) const;
+  // 選ぶ位置を j と map_、draws_ に入れる。token は、選ぶ位置の番号を、tokens の添字に変える
+  void take_picks(Job& j, const densil_pick* picks, uint32_t n, uint32_t masks, const std::vector<uint32_t>& token);
+  void check_picks(uint32_t n, const densil_pick* picks, uint32_t masks) const;
+  uint64_t launch(Job&& j);
   bool has(uint32_t feature) const { return c_.features & feature; }
   bool has_kind(uint32_t kind, bool linear) const;
   std::pair<int, int> shape(const Id& id) const;
   void plan_tensors(const densil_config& c);
   Mat* ram_matrix(const densil_tensor& t);
   Stack stack(uint32_t draft, uint32_t layer, std::initializer_list<uint32_t> kinds) const;
-  void commit_draft(const Refs& r, const uint32_t* src, int n);
+  // x の範囲 t にある中間特徴から、ドラフターの KV を作る。at は commit_rope_ の空いている場所
+  void commit_draft(const Refs& r, const Act& x, const Span& t, const uint32_t* positions, int at);
   void draft_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
   bool mtp() const { return !draft_.empty() && dc_.kind == DENSIL_DRAFT_MTP; }
   bool assistant() const { return !draft_.empty() && dc_.kind == DENSIL_DRAFT_ASSISTANT; }
@@ -159,7 +185,7 @@ class Engine {
   int draft_kv() const { return assistant() ? 0 : int(dc_.n_kv_head) * (mtp() ? HD_ : HEAD_DIM); }
   void reserve_mtp(const densil_config& c);
   void gather_mtp(const densil_commit* commits, uint32_t n);
-  void commit_mtp(const Refs& r, int n);
+  void commit_mtp(const Refs& r, int n, const uint32_t* positions, int at);
   // [n] 個の系列を進め、求めた位置の数を返す
   int mtp_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
   // draft_h0_ の埋め込みと tmp_ の特徴から 1 つ進め、出力ヘッドの入力を x_ に、次の特徴を tmp_ に置く
@@ -169,10 +195,12 @@ class Engine {
   // cat_ から、埋め込みと特徴をまとめた T 個を h_ に作り、Attention の入力を x_ に置く
   void enter_mtp(int T);
   void start_stream();
+  bool streaming_ = false;  // 次のステップのために、重みを送り始めているか
 
   densil_config c_;
   int D_, FF_, HD_, QD_, KD_, V_, rope_dims_;
   int LC_, LV_;  // 線形 Attention の、畳み込みのチャンネルと、V の幅
+  int read_ = 0;  // まとめて読めるトークン数。0 なら使えない
   bool vnni_;
   Pool pool_;
   Gpu gpu_;
@@ -197,6 +225,14 @@ class Engine {
   float *ctl_ = nullptr, *h_, *tmp_, *qkvg_, *q_, *att_, *f_, *gu_, *p_, *raw_, *logits_, *out_norm_;
   uint8_t *head_at_, *sampler_, *ring_[2]{};
   size_t ring_bytes_ = 0;
+  size_t ffn_floats_ = 0;  // p_ に置ける値の数。gu_ はその 2 倍
+  // 通常のステップの x_、h_、tmp_、f_、raw_、logits_ と、まとめて読むときの値は、同じ領域を使い分ける
+  uint8_t* work_ = nullptr;
+  struct Wide {
+    float *h, *f, *tmp, *emb;  // [D][T]
+    Act in, mid;               // D 個と、FFN の幅の入力
+    Act feat;                  // ドラフターに渡す中間特徴。feat_ に置く
+  } wide_{};
   Mat embed_mat_{};
   std::vector<float> rope_factors_;
   Stack head_, feat_in_;  // feat_in_ は、中間特徴をまとめる行列
@@ -230,6 +266,9 @@ class Engine {
   Shared<Draw> draws_;
   Shared<densil_output> out_;
   RefBuf step_refs_, commit_refs_, draft_refs_;
+  RefBuf read_refs_;  // Batch と、1 系列分の表 2 つを、範囲ごとに続けて置く
+  size_t read_spans_ = 0;
+  size_t read_words() const { return sizeof(Batch) / 4 + 2 * size_t(stride_); }
   int stride_ = 0;  // 表の 1 系列分の長さ
   int local_window_ = 0;  // 最後のローカル層の範囲
   Shared<uint32_t> commit_src_, commit_order_, commit_from_, draft_from_, cand_ids_;

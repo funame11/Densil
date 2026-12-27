@@ -239,7 +239,7 @@ struct Handle {
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = KV, c.head_dim = uint32_t(m.z.dim), c.vocab = V;
     c.global_head_dim = uint32_t(m.z.global_dim), c.global_kv_heads = uint32_t(m.z.global_kv), c.logit_softcap = m.z.soft;
-    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 64, c.max_seqs = 2, c.global_blocks = c.local_blocks = 4, c.threads = 4, c.use_igpu = igpu;
+    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 64, c.max_seqs = 2, c.global_blocks = c.local_blocks = 4, c.threads = 4, c.use_igpu = igpu, c.max_read = 256;
     c.norm_eps = c.post_norm_eps = EPS, c.logit_scale = m.z.logit, c.features = m.z.features;
     c.vram_budget = 1 << 28, c.pinned_budget = 1 << 26, c.layers = ls.data(), c.rope_dims = uint32_t(m.z.rope);
     if (m.z.factors) c.rope_factors = m.factors.data();
@@ -261,6 +261,11 @@ struct Handle {
     if (e) ok(w.load(e));
   }
   ~Handle() { densil_engine_destroy(e); }
+  // 続きをまとめて読み、最後のトークンの次のロジットを返す
+  ref::Vec read(const std::vector<uint32_t>& tokens, uint32_t from, uint32_t n) {
+    const uint32_t blocks[] = {2, 1};
+    return ref::read(e, {{{blocks, blocks, 2, from, 0, 0}, &tokens[from], n, 0, DENSIL_NONE, 0}}, V);
+  }
   // マスクで選べるトークンを 1 つに絞ったときの答えも確かめる
   ref::Vec run(const std::vector<uint32_t>& tokens, const std::vector<uint32_t>& counts) {
     ref::Vec all;
@@ -348,6 +353,12 @@ TEST(Assistant, DoesNotDependOnHowTheSequenceWasComputed) {
     const densil_draft d{{first, first, 2, uint32_t(t[i].size()), 0, 0}, i, 0};
     ok(densil_draft_run(other.e, &d, 1, ids.data(), scores.data(), nullptr));
     want_ids[i] = ids, want[i] = scores;
+    // まとめて読んでも同じ
+    const auto size = uint32_t(t[i].size()), half = size * 2 / 3;
+    other.read(t[i], 0, half);
+    EXPECT_TRUE(other.read(t[i], half, size - half) == ref::Vec(plain.end() - V, plain.end())) << i;
+    ok(densil_draft_run(other.e, &d, 1, ids.data(), scores.data(), nullptr));
+    EXPECT_TRUE(ids == want_ids[i] && scores == want[i]) << i;
   }
   uint32_t length[2]{};
   const auto view = [&](uint32_t i) { return densil_seq{own[i], own[i], 2, length[i], 0, 0}; };
@@ -411,6 +422,18 @@ TEST_P(Arch, MatchesTheReferenceModelInEveryPlacement) {
   EXPECT_LT(e, 2 * floor);
   for (const char* places : {"RRRR", "SSSS", "GSRG"})
     for (bool igpu : {false, true}) EXPECT_TRUE(Handle(m, places, igpu).run(t, {1, 32, 2, 3, 13}) == got) << places << " 内蔵 GPU " << igpu;
+  // まとめて読んでも同じ。範囲とブロックをまたぐ長さで比べる
+  std::vector<uint32_t> longer(450);
+  for (auto& x : longer) x = r() % V;
+  const auto steps = Handle(m, "GGGG").run(longer, {16});
+  EXPECT_TRUE(Handle(m, "GSRG").run(longer, {64}) == steps) << "範囲より多いトークンを 1 度に進める";
+  for (const char* places : {"GGGG", "SSSS", "GSRG"}) {
+    Handle h(m, places);
+    for (const auto& [from, n] : {std::pair{0u, 130u}, {130u, 256u}, {386u, 64u}}) {
+      const auto at = steps.begin() + ptrdiff_t((from + n) * V);
+      EXPECT_TRUE(h.read(longer, from, n) == ref::Vec(at - V, at)) << places << " 位置 " << from;
+    }
+  }
 }
 INSTANTIATE_TEST_SUITE_P(All, Arch, testing::ValuesIn(SHAPES), [](const auto& i) { return std::string(i.param.name); });
 

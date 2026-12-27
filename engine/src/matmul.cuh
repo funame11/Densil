@@ -1,11 +1,12 @@
-// 行列積のカーネルの共通部分。matmul.cu、matmul_iq.cu、matmul_block.cu だけが読み込む。
-// 形式が多く、翻訳に時間がかかるので、3 つのファイルに分けている。計算の順序は docs/NUMERICS.md で決めている。
+// 行列積のカーネルの共通部分。matmul.cu、matmul_iq.cu、matmul_block.cu、matmul_open.cu だけが読み込む。
+// 形式が多く、翻訳に時間がかかるので、4 つのファイルに分けている。計算の順序は docs/NUMERICS.md で決めている。
 #pragma once
 #include "matmul.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #include <sm_61_intrinsics.h>
 #include <type_traits>
 
@@ -14,7 +15,17 @@ namespace {
 
 // 1 スレッドが 1 行を受け持つ。32 スレッドの読み出しが連続した 512 バイトになるよう、行を並べてある。
 // x は 2 群ずつ共有メモリへ読む。N はまとめて計算するトークン数で、そのうち valid 個を使う。
+// 同じ行を計算するブロックは、トークンの組(pass)だけを変えて続けて並べる。ほぼ同時に動くので、重みは
+// キャッシュから読め、行の少ない行列でも GPU が空かない。
 constexpr int MB = 256;
+// 重みの後の引数。x は [群][T][256] のうちトークン t0 から count 個、out は [行][To]
+#define TOKENS int rows, int G, int T, int t0, int passes, int count
+// blockIdx から、受け持つ行と、トークンの組を決める
+#define SHARE                                                                              \
+  const int tid = threadIdx.x, row = blockIdx.x / passes * MB + tid, lane = row % 32;      \
+  const int from = int(blockIdx.x) % passes * N, valid = min(N, count - from);             \
+  const bool on = row < rows;                                                              \
+  t0 += from
 __device__ int byte_of(unsigned w, int i) { return w >> i * 8 & 255; }
 template <int N>
 __device__ void load_groups(const int8_t* x, const float* xs, int g, int T, int t0, int valid, int* sx, float* sc) {
@@ -103,6 +114,7 @@ struct Row {
   static constexpr bool TREE = E == Enc::Nvfp4;                  // 係数 d を 16 要素ごとに持ち、群の中を木の形で足す
   static constexpr bool HALVES = E == Enc::Q2K || E == Enc::Q3K || E == Enc::Iq1M || E == Enc::Iq2Xs || E == Enc::Iq2S || TREE;  // 係数が 16 要素ごと
   static constexpr bool MIN = E == Enc::Q2K || E == Enc::Q5K;
+  static constexpr bool SHIFT = E == Enc::Q3K;                                       // PAIRS の和で、値のずれも直す
   static constexpr bool SUB = E == Enc::Q5K || E == Enc::Q20 || E == Enc::Iq1S || E == Enc::Q40 || E == Enc::Q50 || LOW;  // 32 要素ごとの和を使う
   static constexpr bool PAIRS = E == Enc::Q2K || E == Enc::Q3K;                      // 16 要素ごとの和を使う
   const uint4* w;        // 群の先頭。16 バイトごとに 32 行分が並ぶ
@@ -162,6 +174,7 @@ struct Row {
     const unsigned x = byte(i), e = x >> 3 & 15, f = x & 7;
     return x == 127 ? 0.f : e ? __uint_as_float((e + 119) << 23 | f << 20) : float(f) * 0x1p-10f;
   }
+  __device__ int min16(int i) const { return int(byte(i) >> 4); }  // Q2_K の、16 要素ごとの下限
   // Q5_K の 6 ビットの係数。a[1] が scale、a[2] が min、a[3] がそれぞれの残り
   __device__ int six(int which, int k) const {
     const unsigned b = a[1 + which] >> k % 4 * 8;
@@ -276,15 +289,81 @@ struct Row {
   }
 };
 
+// 番号の並んだ語を、値のバイトに直す。common.hpp の level() と同じ値になる
+template <Enc O>
+__device__ unsigned levels(unsigned x) {
+  if constexpr (O != Enc::Iq4Xs && O != Enc::Iq4Nl) x &= 0x0F0F0F0F;
+  if constexpr (O == Enc::Q2K || O == Enc::Q41) return x;
+  else if constexpr (O == Enc::Q3K) return minus(x, 0x04040404);
+  else if constexpr (O == Enc::Q20) return minus(x, 0x01010101);
+  else if constexpr (O == Enc::Q40) return minus(x, 0x08080808);
+  else if constexpr (O == Enc::Iq4Xs || O == Enc::Iq4Nl) return iq4_levels(x);
+  else if constexpr (O == Enc::Mxfp4 || O == Enc::Nvfp4) return fp4_levels(x);
+  else if constexpr (O == Enc::Iq1S || O == Enc::Iq1M) return minus((x & 0x03030303) << 3 | (x & 0x04040404) >> 1, 0x09090909);
+  else if constexpr (O == Enc::Iq2Xxs || O == Enc::Iq2Xs || O == Enc::Iq2S) return minus((x & 0x07070707) * 17 + (x >> 3 & 0x01010101), 0x2B2B2B2B);
+  else if constexpr (O == Enc::Iq3Xxs) {
+    const unsigned y = ~x, all = x & x >> 1 & x >> 2 & x >> 3 & 0x01010101, none = y & y >> 1 & y >> 2 & y >> 3 & 0x01010101;
+    return minus((x << 3) + 2 * all, 0x3C3C3C3C + 2 * none);
+  } else {
+    static_assert(O == Enc::Iq3S);
+    return minus(x << 1, 0x0F0F0F0F);
+  }
+}
+// RAM 用に開いた並び(common.hpp の Form)の、1 行の 1 群。使い方は Row と同じ
+template <Enc E>
+struct Opened {
+  static constexpr Mat::Parts Z = Mat::parts(E);
+  static constexpr Form F = form(E);
+  static constexpr Enc FROM = original(E);
+  static constexpr bool MIN = has_min(F), LOW = has_low(F), TREE = F == Form::F4Half, FLOATS = many_floats(F) && !TREE, HALVES = !FLOATS;
+  static constexpr bool SUB = LOW, PAIRS = MIN, SHIFT = false, NIBBLES = nibbles(F);
+  static constexpr int HEAD = many_floats(F) ? 0 : MIN ? 2 : 1;  // 値の前にある、係数の 16 バイトの数
+  const uint4* w;
+  float a[Z.aux / 4];
+  unsigned c[8], s[4], m[4];
+  float d, dmin = 0;
+
+  __device__ void load(int u, unsigned* v) const {
+    const uint4 x = w[u * 32];
+    v[0] = x.x, v[1] = x.y, v[2] = x.z, v[3] = x.w;
+  }
+  __device__ Opened(const uint8_t* codes, const uint8_t* aux, const uint8_t*, size_t at, int lane, const unsigned*) : w(reinterpret_cast<const uint4*>(codes) + at * 32 * (Z.codes / 16) + lane) {
+    const float* p = reinterpret_cast<const float*>(aux) + (at * 32 + lane) * (Z.aux / 4);
+#pragma unroll
+    for (int i = 0; i < int(Z.aux / 4); ++i) a[i] = p[i];
+    d = a[0];
+    if constexpr (HEAD > 0) load(0, s);
+    if constexpr (MIN) dmin = a[1], load(1, m);
+  }
+  __device__ static int byte(const unsigned* v, int i) { return int8_t(v[i / 4] >> i % 4 * 8); }
+  __device__ int min16(int i) const { return byte(m, i); }
+  __device__ float scale32(int k) const { return a[k]; }
+  __device__ float low32(int k) const { return a[8 + k]; }
+  __device__ float scale16(int i) const { return Row<Enc::Iq2Xxs>::half(__float_as_uint(a[i / 2]) >> i % 2 * 16 & 0xFFFF); }
+  __device__ int words(int k, unsigned* v, int* f) {
+    if constexpr (HEAD > 0) f[0] = byte(s, 2 * k), f[1] = byte(s, 2 * k + 1);
+    if constexpr (NIBBLES) {
+      if (k % 2 == 0) load(HEAD + k, c), load(HEAD + k + 1, c + 4);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = levels<FROM>(c[i] >> k % 2 * 4);
+    } else {
+      load(HEAD + 2 * k, v), load(HEAD + 2 * k + 1, v + 4);
+    }
+    return 0;
+  }
+};
+
+template <Enc E>
+using RowOf = std::conditional_t<opened(E), Opened<E>, Row<E>>;
+
 template <int N, Enc E>
-__global__ void k_matmul_ggml(const uint8_t* codes, const uint8_t* aux, const uint8_t* mul, int rows, int G, int T, int t0, int valid,
-                              const int8_t* x, const int* xsub, const float* xs, float factor, float* out) {
-  using R = Row<E>;
+__global__ void k_matmul_ggml(const uint8_t* codes, const uint8_t* aux, const uint8_t* mul, TOKENS,
+                              const int8_t* x, const int* xsub, const float* xs, float factor, float* out, int To) {
+  using R = RowOf<E>;
   __shared__ int sx[2 * N * 64], sb[R::SUB ? 2 * N * 8 : 1], sp[R::PAIRS ? 2 * N * 16 : 1];
   __shared__ float sc[2 * N];
   __shared__ unsigned table[GRID_WORDS<E> + 1];
-  const int tid = threadIdx.x, row = blockIdx.x * MB + tid, lane = row % 32;
-  const bool on = row < rows;
+  SHARE;
   const size_t base = size_t(row / 32) * G;
   if constexpr (GRID_WORDS<E> > 0)
     for (int i = tid; i < GRID_WORDS<E>; i += MB) table[i] = grid_of<E>()[i];
@@ -337,8 +416,8 @@ __global__ void k_matmul_ggml(const uint8_t* codes, const uint8_t* aux, const ui
               int p = part[j];
               if constexpr (R::PAIRS) {
                 const int sum = sp[(h * N + j) * 16 + 2 * k + half];
-                if (E == Enc::Q3K) p -= by * sum;
-                if (E == Enc::Q2K) m[j] += int(r.byte(2 * k + half) >> 4) * sum;
+                if constexpr (R::SHIFT) p -= by * sum;
+                if constexpr (R::MIN) m[j] += r.min16(2 * k + half) * sum;
               }
               s[j] += f[half] * p, part[j] = 0;
             }
@@ -356,7 +435,8 @@ __global__ void k_matmul_ggml(const uint8_t* codes, const uint8_t* aux, const ui
         }
       if constexpr (!R::HALVES) {
         const float d = R::FLOATS ? r.scale32(k) : 0;
-        const int low = E == Enc::Q5K ? r.six(1, k) : 0;
+        int low = 0;
+        if constexpr (E == Enc::Q5K) low = r.six(1, k);
         const float add = R::LOW ? r.low32(k) : 0;
 #pragma unroll
         for (int j = 0; j < N; ++j) {
@@ -381,27 +461,33 @@ __global__ void k_matmul_ggml(const uint8_t* codes, const uint8_t* aux, const ui
       }
   }
   if (on)
-    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j] * factor;
+    for (int j = 0; j < valid; ++j) out[size_t(row) * To + from + j] = acc[j] * factor;
 }
 
-
-// カーネルを、16 トークンずつ投入する。pick(N) は、N トークン用のカーネルを返す
-template <class F>
-void launch(cudaStream_t s, const Mat& m, const Act& x, int T, float* out, F pick) {
+// カーネルを投入する。pick(N) は、N トークン用のカーネルを返す。1 組は MOST トークンで、端数だけを小さな組にする。
+// 組を大きくすると重みの復号と読み出しが減るが、レジスターに収まる数までしか速くならない。
+template <int MOST, class F>
+void launch(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out, F pick) {
   const int blocks = (m.rows + MB - 1) / MB;
-  for (int t = 0; t < T; t += 16) {
-    const int valid = std::min(16, T - t);
-    const auto run = [&](auto n) { pick(n)<<<blocks, MB, 0, s>>>(m.codes, m.aux, m.mul, m.rows, m.groups(), T, t, valid, x.q, x.sub, x.scale, m.factor, out); };
-    switch (std::bit_ceil(unsigned(valid))) {
-      case 1: run(std::integral_constant<int, 1>{}); break;
-      case 2: run(std::integral_constant<int, 2>{}); break;
-      case 4: run(std::integral_constant<int, 4>{}); break;
-      case 8: run(std::integral_constant<int, 8>{}); break;
-      default: run(std::integral_constant<int, 16>{}); break;
-    }
+  const auto run = [&](auto n, int from, int passes, int count) {
+    pick(n)<<<blocks * passes, MB, 0, s>>>(m.codes, m.aux, m.mul, m.rows, m.groups(), t.stride, t.first + from, passes, count, x.q, x.sub, x.scale, m.factor, out + from, t.out);
+  };
+  constexpr std::integral_constant<int, MOST> most{};
+  const int full = t.count / MOST, rest = t.count % MOST;
+  if (full) run(most, 0, full, full * MOST);
+  if (!rest) return;
+  switch (std::bit_ceil(unsigned(rest))) {
+    case 1: run(std::integral_constant<int, 1>{}, t.count - rest, 1, rest); break;
+    case 2: run(std::integral_constant<int, 2>{}, t.count - rest, 1, rest); break;
+    case 4: run(std::integral_constant<int, 4>{}, t.count - rest, 1, rest); break;
+    case 8: run(std::integral_constant<int, 8>{}, t.count - rest, 1, rest); break;
+    case 16: run(std::integral_constant<int, 16>{}, t.count - rest, 1, rest); break;
+    default: run(most, t.count - rest, 1, rest); break;
   }
 }
-#define LAUNCH(e, kernel) case e: launch(s, m, x, T, out, [](auto n) { return kernel; }); return true
+// 1 トークンごとに持つ途中の値が多い形式は、most を 16 にする
+#define LAUNCH(e, most, kernel) \
+  case e: launch<most>(s, m, x, t, out, [](auto n) { return kernel; }); return true
 
 }  // namespace
 }  // namespace densil

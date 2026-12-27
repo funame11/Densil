@@ -2,6 +2,8 @@
 //!
 //! 1 ステップの流れ: 取り消しの反映 → 開始できるリクエストの受け入れ → 投機の候補 → 計算 →
 //! 検証 → 採用したトークンの KV への記録。
+//!
+//! 入力の計算だけが残っているときは、ステップの代わりに、より多くのトークンをまとめて読む。
 
 use crate::constraint::{Constraint, Rule};
 use crate::kv::{Kv, Track, common};
@@ -12,8 +14,8 @@ use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use densil_core::{Error, Result, pick, tr};
 use densil_engine::{
-    Backend, Commit, Draft, Interrupt, Lattice, Limits, NONE, Output, Pick, Sampling, SeqView,
-    Step, Token,
+    Backend, Commit, Draft, Interrupt, Lattice, Limits, NONE, Output, Pick, Read, Sampling,
+    SeqView, Step, Token,
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -86,6 +88,8 @@ pub struct Config {
     pub speculation: Speculation,
     /// 同じ書き出しの計算を使い回す。
     pub reuse: bool,
+    /// 長い入力を、まとめて読む。使わなくても、結果は変わらない。
+    pub read: bool,
     /// 投機ありのステップのトークン数を固定する。測定用。
     pub fixed_tokens: Option<usize>,
 }
@@ -98,6 +102,7 @@ impl Default for Config {
             itl_limit_s: 0.6,
             speculation: Speculation::Auto,
             reuse: true,
+            read: true,
             fixed_tokens: None,
         }
     }
@@ -388,13 +393,51 @@ impl Scheduler {
         if self.active.is_empty() {
             return Ok(events);
         }
-        let parts = self.compose(b)?;
-        match self.compute(b, &parts, &mut events) {
-            // 何も記録していないので、取り消しを反映するだけでよい
+        let done = match self.reading() {
+            Some(parts) => {
+                let r = self.read(b, &parts, &mut events);
+                if r.is_err() {
+                    self.restart(&parts, b)?;
+                }
+                r
+            }
+            None => {
+                let parts = self.compose(b)?;
+                self.compute(b, &parts, &mut events)
+            }
+        };
+        match done {
+            // 何も記録していないか、やり直しの用意が済んでいるので、取り消しを反映するだけでよい
             Err(Error::Cancelled) => self.reap(b, &mut events)?,
             r => r?,
         }
         Ok(events)
+    }
+
+    /// 入力の計算だけが残っていて、まとめて読むほうが速ければ、その分け方。
+    fn reading(&self) -> Option<Vec<Part>> {
+        if !self.config.read
+            || self.limits.max_read == 0
+            || self.active.iter().any(|a| a.left() == 1)
+        {
+            return None;
+        }
+        let all: Vec<_> = (0..self.active.len()).collect();
+        let parts = self.fill(&all, self.limits.max_read as usize);
+        let n = parts.iter().map(|p| p.chain).sum();
+        self.times.prefers_read(n).then_some(parts)
+    }
+
+    /// 読んでいる途中で終わったリクエストは、KV が壊れているので、待ち行列の先頭へ戻して初めからやり直す。
+    fn restart(&mut self, parts: &[Part], b: &mut dyn Backend) -> Result<()> {
+        let mut at: Vec<_> = parts.iter().map(|p| p.at).collect();
+        at.sort_unstable();
+        for i in at.into_iter().rev() {
+            let a = self.active.remove(i);
+            let job = self.close(a, false, b)?;
+            self.waiting.push_front(job);
+        }
+        Ok(())
     }
 
     /// 取り消されたリクエストを終える。
@@ -520,12 +563,7 @@ impl Scheduler {
         let (ready, filling): (Vec<_>, Vec<_>) =
             (0..self.active.len()).partition(|&i| self.active[i].left() == 1);
         let most = self.limits.max_batch as usize;
-        if self.drafting()
-            && let Some(s) = &mut self.small
-        {
-            let jobs = self.active.iter().map(|a| (a.job.id, &a.job.tokens[..]));
-            s.follow(&jobs.collect::<Vec<_>>())?;
-        }
+        self.follow()?;
         if ready.is_empty() {
             return Ok(self.fill(&filling, most));
         }
@@ -567,6 +605,17 @@ impl Scheduler {
             }
         }
         parts
+    }
+
+    /// 小型モデルを、本体に追いつかせる。
+    fn follow(&mut self) -> Result<()> {
+        if self.drafting()
+            && let Some(s) = &mut self.small
+        {
+            let jobs = self.active.iter().map(|a| (a.job.id, &a.job.tokens[..]));
+            s.follow(&jobs.collect::<Vec<_>>())?;
+        }
+        Ok(())
     }
 
     /// ドラフターを使う状況か。
@@ -852,6 +901,99 @@ impl Scheduler {
             let written = path.iter().map(|&t| tokens[t as usize].id);
             self.kv.advance(&mut self.active[p.at].track, written);
         }
+        self.end(ended, b, events)
+    }
+
+    /// 入力の続きを、まとめて読む。エラーが返ったら、読んでいたリクエストは続けられない。
+    fn read(&mut self, b: &mut dyn Backend, parts: &[Part], events: &mut Vec<Event>) -> Result<()> {
+        self.follow()?;
+        // 入力を読み終える部分だけが、次のトークンを選ぶ
+        let whole = |s: &Self, p: &Part| p.chain == s.active[p.at].left();
+        let (mut picks, mut masks, mut saves) = (Vec::new(), Vec::new(), Vec::new());
+        for (part, p) in parts.iter().enumerate() {
+            let last = whole(self, p);
+            let a = &mut self.active[p.at];
+            if last {
+                let mut mask = NONE;
+                if a.job.rule.is_some() {
+                    mask = masks.len() as u32;
+                    masks.push((part, None));
+                }
+                picks.push(Pick {
+                    token: part as u32,
+                    mask,
+                    sampling: a.job.params.sampling,
+                });
+            }
+            let t = &mut a.track;
+            self.kv.grow(t, t.len() + p.chain)?;
+            saves.push(self.kv.save(t, p.chain));
+        }
+        let commits: Vec<_> = parts
+            .iter()
+            .zip(saves)
+            .map(|(p, save)| {
+                let a = &self.active[p.at];
+                Commit {
+                    seq: a.track.view(),
+                    tokens: &a.job.tokens[a.track.len()..][..p.chain],
+                    save,
+                }
+            })
+            .collect();
+        let n: usize = parts.iter().map(|p| p.chain).sum();
+        let before = b.stats()?;
+        let ticket = b.submit_read(&Read {
+            seqs: &commits,
+            picks: &picks,
+            masks: masks.len() as u32,
+        })?;
+        self.shared.interrupt_if_idle(&self.shared.live());
+        if !masks.is_empty() {
+            let bits = self.masks(parts, &masks);
+            b.set_mask(ticket, &bits)?;
+        }
+        let out = b.wait(ticket)?.outputs;
+        let took = b.stats()?.since(&before);
+        self.times.observe_read(n, took.step_ns as f64 / 1e9);
+        self.counters.computed += n as u64;
+
+        let (mut out, mut ended) = (out.iter(), Vec::new());
+        for p in parts {
+            let last = whole(self, p);
+            let a = &mut self.active[p.at];
+            let from = a.track.len();
+            let new = a.job.tokens[from..from + p.chain].iter().copied();
+            self.kv.advance(&mut a.track, new);
+            if !last {
+                continue;
+            }
+            let o = out.next().expect("one for each pick");
+            let stop = a.job.walk(
+                p,
+                0,
+                std::slice::from_ref(o),
+                &mut Vec::new(),
+                |id, output| {
+                    events.push(Event::Token { id, output });
+                },
+            );
+            self.counters.turns += 1;
+            self.counters.generated += 1;
+            if let Some(s) = stop.or_else(|| a.job.full(self.limits.context)) {
+                ended.push((p.at, s));
+            }
+        }
+        self.end(ended, b, events)
+    }
+
+    /// 終わったリクエストを片付ける。
+    fn end(
+        &mut self,
+        mut ended: Vec<(usize, Stop)>,
+        b: &mut dyn Backend,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
         ended.sort_by_key(|e| std::cmp::Reverse(e.0));
         for (at, stop) in ended {
             let a = self.active.remove(at);

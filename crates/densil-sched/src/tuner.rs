@@ -5,7 +5,7 @@
 
 use densil_core::Result;
 use densil_engine::Stats;
-use densil_plan::{Calibration, Place, Plan, Sizes, Step};
+use densil_plan::{Calibration, Place, Plan, ReadTime, Sizes, Step};
 
 /// 担当を変えると、先読みした重みを捨てて送り直す。そのために失う秒数。
 const SWITCH_S: f64 = 0.04;
@@ -135,6 +135,15 @@ impl Tuner {
         (1..=most)
             .map(|t| self.time(self.best(t.into()), t.into()))
             .collect()
+    }
+
+    /// 長い入力をまとめて読む時間の予測。常駐しない重みを、すべて GPU へ送る。
+    pub fn predict_read(&self) -> ReadTime {
+        let places = self.places();
+        let ffn = self.sizes.ffn.iter().zip(&places);
+        let sent = ffn.filter(|(_, p)| **p != Place::Resident);
+        let sent = sent.map(|(f, _)| f.native).sum::<u64>() + self.plan.ram.attn;
+        self.live.read(sent, places.len() as u32)
     }
 
     /// 次のステップの担当を変えるべきなら、新しい担当を返す。
@@ -277,6 +286,21 @@ mod tests {
             gpu_busy_ns: ns(gpu),
             ..Stats::default()
         }
+    }
+
+    /// 読む時間は、短ければ転送、長ければ計算で決まる。VRAM から外した層は、転送に加わる。
+    #[test]
+    fn reads_send_everything_outside_the_vram() {
+        let c = Calibration::example();
+        let (p, s) = setup(&c);
+        let mut t = Tuner::new(&c, &p, &s, None);
+        let (r, resident) = (t.predict_read(), p.count(Place::Resident));
+        let want = |out: u32| f64::from(52 - resident + out) * FFN as f64 / 9.9e9;
+        assert!((r.sent - want(0)).abs() < 1e-9);
+        let full = 0.180 + 52.0 * (0.0009 + 0.00004 * 64.0);
+        assert!((r.fixed + 64.0 * r.each - full).abs() < 1e-9);
+        t.evict(3);
+        assert!((t.predict_read().sent - want(3)).abs() < 1e-9);
     }
 
     #[test]

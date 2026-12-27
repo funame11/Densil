@@ -1,6 +1,7 @@
 #pragma once
 #include "common.hpp"
 #include "host.hpp"
+#include "matmul.hpp"
 
 #include <functional>
 #include <memory>
@@ -105,7 +106,7 @@ class Gpu {
   }
   void upload(void* dst, const void* src, size_t n);    // 完了まで待つ
   void download(void* dst, const void* src, size_t n);  // 完了まで待つ
-  // ファイルの並びの行列を、GPU 用の並びへ変えながら送る。at は書き始める行で、32 の倍数。
+  // ファイルか RAM の並びの行列を、GPU 用の並びへ変えながら送る。at は書き始める行で、32 の倍数。
   void upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool);
   // 常駐する層を 1 つずつ確保し、実行中に返せるようにする。
   uint8_t* alloc(size_t bytes);
@@ -114,7 +115,8 @@ class Gpu {
 
   // --- 計算。T はまとめて計算するトークン数。float の配列は [要素][T] ---
   void copy_words(const void* src, void* dst, size_t words);
-  void matmul(const Mat& m, const Act& x, int T, float* out);
+  void matmul(const Mat& m, const Act& x, const Span& t, float* out);
+  void matmul(const Mat& m, const Act& x, int T, float* out) { matmul(m, x, {0, T, T, T}, out); }
   struct Vec {
     const float* add = nullptr;   // 正規化して h に足すもの
     const float* post = nullptr;  // その重み。なければ、正規化せずに足す
@@ -155,8 +157,9 @@ class Gpu {
   // gate がなければ、結果をそのまま書く
   void attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out);
   void reserve_kv(KvPool& p);
-  // scratch の src[i] 番目を、token[i] が指す位置へ書く
-  void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n);
+  // 層 [first, first + layers) の scratch の src[i] 番目を、token[i] が指す位置へ書く
+  void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n, int first, int layers);
+  void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n) { kv_store(p, r, src, n, 0, p.layers); }
   void kv_copy(const KvPool& p, uint32_t from, uint32_t to);
 
   // --- 線形 Attention(Gated DeltaNet)---
@@ -167,8 +170,9 @@ class Gpu {
   void reserve_states(StatePool& p, int slots);
   // in は Q、K、V、ゲートを縦につないだもの、ctl は β と α。out は [heads * 128][T]。系列は [0, seqs)
   void linear(const StatePool& p, int layer, const Linear& w, const Refs& r, int seqs, const float* in, const float* ctl, int T, float* out);
-  // 直前のステップの src[0]、src[1]、… を順に、枠へ反映する。全層をまとめて行う
-  void linear_commit(const StatePool& p, int slot, const uint32_t* src, int n);
+  // 層 [first, first + layers) の scratch の src[0]、src[1]、… を順に、枠へ反映する
+  void linear_commit(const StatePool& p, int slot, const uint32_t* src, int n, int first, int layers);
+  void linear_commit(const StatePool& p, int slot, const uint32_t* src, int n) { linear_commit(p, slot, src, n, 0, p.layers); }
   // 投入した順に行う写しと消去。RAM は普通のメモリでよい
   void copy(void* dst, const void* src, size_t n);
   void clear(void* p, size_t n);
@@ -179,7 +183,8 @@ class Gpu {
   void gather(const float* x, int T, const StatePool& p, const uint32_t* from, int O, float* out);
   // x の t 列目を、枠の extras に写す
   void keep(const float* x, int T, int t, const StatePool& p, int slot);
-  void normalize(const float* x, const float* w, float eps, int n, int T, float* out);
+  void normalize(const float* x, const float* w, float eps, int n, const Span& t, float* out);
+  void normalize(const float* x, const float* w, float eps, int n, int T, float* out) { normalize(x, w, eps, n, {0, T, T, T}, out); }
   void matmul_bf16(const uint8_t* m, int rows, int cols, const float* x, int T, float* out);
   // block トークンごとに独立な、過去方向の畳み込み。係数は base[tap][n] + dynamic[tap][n / group][T]
   void convolve(const float* x, const float* dynamic, const float* base, int kernel, int group, int block, int n, int T, float* out, bool add);
@@ -219,6 +224,20 @@ class Gpu {
   uint8_t* stream_acquire();  // 次の重みの転送を待つ命令を投入し、置き場所を返す
   void stream_release();      // 使い終わった段へ、次の重みを送る
   void take_copied(uint64_t& ns, uint64_t& bytes);  // 終わった分の転送
+
+  // --- 重みを、使う順に 1 度ずつ送る(まとめて読むとき)---
+  // 2 段の slot を交互に、前から詰めて使う。転送は計算より先へ進み、段を使う計算が終わってから次の重みで上書きする。
+  void feed_start(uint8_t* const slot[2], size_t bytes);  // stream_start の転送を終わらせてから始める
+  uint8_t* feed_room(size_t n);  // 次の n バイトの置き場所。前に得た場所を使う計算は、すべて投入してあること
+  // src の行 [from, from + rows) を、dst の行 at から先へ送る。どちらも 32 の倍数。
+  // pool があれば、src はファイルか RAM の並びで、GPU 用の並びへ変えながら送る。なければ、src は固定メモリにある GPU 用の並び
+  void feed(const Mat& src, int from, int rows, const Mat& dst, int at, Pool* pool);
+  void feed(void* dst, const void* pinned, size_t n);
+  void feed_ready();  // この後の計算を、ここまでに送った重みが届くまで待たせる
+
+  // --- 計算を止めずに、VRAM の値を普通のメモリに残す ---
+  void save(void* to, const void* from, size_t n);  // n は、いつも同じ大きさ以下にする
+  void save_end();                                  // すべて書き終えるまで待つ
 
  private:
   struct Impl;

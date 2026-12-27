@@ -1,6 +1,6 @@
 <sub><a href="../ABI.md">English</a> · <b>日本語</b></sub>
 
-# C ABI v9
+# C ABI v10
 
 Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/densil_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -68,11 +68,11 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 1. `create`
 2. テンソルごとに `tensor_begin` → 書き込み → `tensor_commit`。順序は自由で、すべて 1 度ずつ渡す
 3. `ready`
-4. ステップごとに `submit` →(`n_masks` が 1 以上なら `mask`)→ `wait` →(KV に残すなら `commit`)
+4. ステップごとに `submit` →(`n_masks` が 1 以上なら `mask`)→ `wait` →(KV に残すなら `commit`)。長い入力は、代わりに `read_submit` →(`mask`)→ `wait` で読める
 5. ステップの間に、必要なら `draft_run`、`kv_copy`、`set_places`
 6. `destroy`。いつでも呼べる。投入済みのステップがあれば、終わるのを待つ
 
-同時に投入できるステップは 1 つ。順序を誤ると `DENSIL_INVALID` を返し、状態は変わらない。
+同時に投入できるのは、ステップと `read_submit` を合わせて 1 つ。順序を誤ると `DENSIL_INVALID` を返し、状態は変わらない。
 
 ## KV と系列
 
@@ -101,6 +101,16 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 - 抽選に使う乱数は、`seed` と、選ぶトークンの位置だけで決まる(`NUMERICS.md`)。
 - `mask` は計算の途中で渡せる。エンジンは抽選の直前で待つ。
 - `cancel` を呼ぶと、残りの層と未投入の転送をやめ、`wait` が `DENSIL_CANCELLED` を返す。KV は変わらない。
+
+## まとめて読む
+
+`read_submit` は、入力の続きを、重みを 1 度読む間に `max_read` トークンまで進める。ステップの上限(`max_batch`)より多くまとめられるので、VRAM に載らないモデルでも長い入力を速く読める。
+
+- 渡すのは系列ごとに続くトークンだけで、木の形にはできない。`picks` の `token` は `seqs` の添字で、その系列の最後のトークンの次を選ぶ。
+- **ステップと違い、計算しながら KV と状態に書く。** `commit` は呼ばない。`save_at` と `save_to` は `commit` のときと同じ意味になる。
+- `cancel` したか失敗したときは、読んでいた系列の状態、`length` 以降の KV、`save_to` の状態が壊れている。`length` より前の KV は変わらない。状態を持つモデルでは、控えか初めの状態からやり直す。
+- 結果は、同じトークンをステップに分けて計算したときとビット単位で一致する。
+- VRAM にない FFN は、担当によらず、すべて GPU へ送って計算する。送り先に重みを小分けにして置けない配置では使えない。そのとき `densil_info.max_read` は 0 になる。
 
 ## ドラフト
 

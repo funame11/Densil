@@ -244,12 +244,13 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
   __shared__ float sc[NQ][256], rd[NQ][8];
   const int t = blockIdx.x % T, h0 = blockIdx.x / T * NQ, tid = threadIdx.x, wi = tid / 32, lane = tid % 32;
   const TokenRef ref = batch->token[t];
-  const int lo = c.window ? max(0, ref.pos - c.window + 1) : 0, kept = max(0, ref.length - lo), n = kept + ref.visible, kh = h0 / per_kv;
+  const int lo = c.window ? max(0, ref.pos - c.window + 1) : 0, kept = max(0, ref.length - lo), kh = h0 / per_kv;
+  const int past = max(0, lo - ref.length), n = kept + ref.visible - past;  // 同じステップのトークンも、範囲から外れたら見ない
   const uint32_t* table = tables + size_t(ref.seq) * stride;
   // i 番目に見える行。scratch の行には印を付ける
   constexpr size_t SCRATCH = size_t(1) << 63;
   const auto row_of = [&](int i) {
-    if (i >= kept) return SCRATCH | (size_t(kh) * MAX_BATCH + batch->path[t][i - kept]);
+    if (i >= kept) return SCRATCH | (size_t(kh) * MAX_BATCH + batch->path[t][i - kept + past]);
     return (size_t(table[(lo + i) / KV_BLOCK]) * c.kv_heads + kh) * KV_BLOCK + (lo + i) % KV_BLOCK;
   };
   for (int i = tid; i < NQ * HD; i += 256) q[i / HD][i % HD] = qo[(size_t(t) * heads + h0 + i / HD) * HD + i % HD] * scale;
@@ -544,7 +545,7 @@ __global__ void k_gather(const float* x, int n, int T, const uint8_t* slots, siz
 __global__ void k_keep(const float* x, int n, int T, int t, float* out) {
   for (int i = threadIdx.x; i < n; i += VB) out[i] = x[size_t(i) * T + t];
 }
-__global__ void k_normalize(const float* x, const float* w, float eps, int n, int T, float* out) {
+__global__ void k_normalize(const float* x, const float* w, float eps, int n, int T, float* out, int To) {
   __shared__ float sh[VB / 32];
   const int t = blockIdx.x, tid = threadIdx.x;
   float s = 0;
@@ -553,7 +554,7 @@ __global__ void k_normalize(const float* x, const float* w, float eps, int n, in
     s += v * v;
   }
   const float r = rsqrtf(block_sum(s, sh) / n + eps);
-  for (int i = tid; i < n; i += VB) out[size_t(i) * T + t] = x[size_t(i) * T + t] * r * w[i];
+  for (int i = tid; i < n; i += VB) out[size_t(i) * To + t] = x[size_t(i) * T + t] * r * w[i];
 }
 // 1 ブロックが 4 行 × 16 トークンを受け持ち、列を 256 スレッドで分ける。
 constexpr int BR = 4, BT = 16;
@@ -853,6 +854,8 @@ struct Gpu::Impl {
   std::vector<uint8_t*> pinned, single;
   std::vector<HostMem> shared;
   uint8_t* stage[2]{};
+  cudaEvent_t staged[2]{};  // stage の中身を送り終えた印
+  int stage_at = 0;
   Shared<int> flag, go;
   int seq = 0;
   Timer busy, copy;
@@ -861,7 +864,25 @@ struct Gpu::Impl {
   uint8_t* slot[2]{};
   cudaEvent_t copied[2]{}, used[2]{};
   uint64_t cur = 0;
+  // 順に 1 度ずつ送るとき。slot[turn] の room バイト目から先が空いている
+  size_t slot_bytes = 0, room = 0;
+  int turn = 0;
+  // 普通のメモリへ写す途中の値
+  struct Saving {
+    std::vector<uint8_t*> p;  // 固定メモリ。使い始めるまで空
+    size_t bytes = 0;
+    cudaEvent_t done[4]{};
+    void* to[4]{};
+    size_t n[4]{};
+    int at = 0;
+  } saving;
 
+  void finish_save(int i) {
+    if (!saving.to[i]) return;
+    CK(cudaEventSynchronize(saving.done[i]));
+    std::memcpy(saving.to[i], saving.p[size_t(i)], saving.n[i]);
+    saving.to[i] = nullptr;
+  }
   void send(int i, uint64_t n) {
     const Gpu::Item& w = items[n % items.size()];
     copy.begin(c);
@@ -892,15 +913,21 @@ Gpu::Gpu() : d(new Impl) {
   for (int i = 0; i < 2; ++i) {
     CK(cudaEventCreate(&d->copied[i]));
     CK(cudaEventCreate(&d->used[i]));
+    CK(cudaEventCreate(&d->staged[i]));
   }
+  for (auto& e : d->saving.done) CK(cudaEventCreate(&e));
 }
 Gpu::~Gpu() {
   cudaDeviceSynchronize();
   for (int i = 0; i < 2; ++i) {
     if (d->copied[i]) cudaEventDestroy(d->copied[i]);
     if (d->used[i]) cudaEventDestroy(d->used[i]);
+    if (d->staged[i]) cudaEventDestroy(d->staged[i]);
     if (d->stage[i]) cudaFreeHost(d->stage[i]);
   }
+  for (cudaEvent_t e : d->saving.done)
+    if (e) cudaEventDestroy(e);
+  for (auto* p : d->saving.p) cudaFreeHost(p);
   for (auto* p : d->pinned) cudaFreeHost(p);
   for (auto* p : d->single) cudaFree(p);
   for (auto& m : d->shared) cudaHostUnregister(m.data());
@@ -962,23 +989,35 @@ void Gpu::upload(void* dst, const void* src, size_t n) { CK(cudaMemcpy(dst, src,
 void Gpu::download(void* dst, const void* src, size_t n) { CK(cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost)); }
 
 void Gpu::upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool) {
-  const Mat::Parts z = Mat::parts(src.enc);
-  const int G = src.groups(), rows = (src.rows + 31) / 32 * 32, chunk = int(STAGE / Mat::bytes(32, src.cols, src.enc)) * 32;
-  cudaEvent_t done[2];
-  for (auto& e : done) CK(cudaEventCreate(&e));
-  for (int r = 0, i = 0; r < rows; r += chunk, i ^= 1) {
-    CK(cudaEventSynchronize(done[i]));
-    const int n = std::min(chunk, rows - r);
-    const Mat m = Mat::at(d->stage[i], n, src.cols, src.enc);
-    pool.each(n, 32, [&](int a, int b) { to_gpu_layout(src, r + a, std::min(r + b, src.rows), m, -r); });
-    const size_t o = size_t(at + r) * G, k = size_t(n) * G;
-    CK(cudaMemcpyAsync(dst.codes + o * z.codes, m.codes, k * z.codes, cudaMemcpyHostToDevice, d->c));
-    CK(cudaMemcpyAsync(dst.aux + o * z.aux, m.aux, k * z.aux, cudaMemcpyHostToDevice, d->c));
-    if (z.mul) CK(cudaMemcpyAsync(dst.mul + o * z.mul, m.mul, k * z.mul, cudaMemcpyHostToDevice, d->c));
-    CK(cudaEventRecord(done[i], d->c));
-  }
+  feed(src, 0, (src.rows + 31) / 32 * 32, dst, at, &pool);
   CK(cudaStreamSynchronize(d->c));
-  for (auto e : done) cudaEventDestroy(e);
+  uint64_t time = 0, bytes = 0;
+  take_copied(time, bytes);  // ステップの間の転送ではないので、数えない
+}
+void Gpu::feed(const Mat& src, int from, int rows, const Mat& dst, int at, Pool* pool) {
+  const Mat::Parts z = Mat::parts(src.enc);
+  const size_t G = size_t(src.groups());
+  // GPU 用の並びの m の行 r から n 行を、dst の行 to へ送る
+  const auto put = [&](const Mat& m, int r, int to, int n) {
+    const size_t a = size_t(r) * G, b = size_t(to) * G, k = size_t(n) * G;
+    d->copy.begin(d->c);
+    CK(cudaMemcpyAsync(dst.codes + b * z.codes, m.codes + a * z.codes, k * z.codes, cudaMemcpyHostToDevice, d->c));
+    if (z.aux) CK(cudaMemcpyAsync(dst.aux + b * z.aux, m.aux + a * z.aux, k * z.aux, cudaMemcpyHostToDevice, d->c));
+    if (z.mul) CK(cudaMemcpyAsync(dst.mul + b * z.mul, m.mul + a * z.mul, k * z.mul, cudaMemcpyHostToDevice, d->c));
+    d->copy.end(d->c, k * z.all());
+  };
+  if (!pool) return put(src, from, at, rows);
+  const int chunk = int(STAGE / Mat::bytes(32, src.cols, src.enc)) * 32;
+  for (int r = 0; r < rows; r += chunk) {
+    const int i = d->stage_at, n = std::min(chunk, rows - r), first = from + r;
+    d->stage_at ^= 1;
+    CK(cudaEventSynchronize(d->staged[i]));
+    const Mat m = Mat::at(d->stage[i], n, src.cols, src.enc);
+    pool->each(n, 32, [&](int a, int b) { to_gpu_layout(src, first + a, std::min(first + b, src.rows), m, -first); });
+    put(m, 0, at + r, n);
+    CK(cudaEventRecord(d->staged[i], d->c));
+    cudaStreamQuery(d->c);
+  }
 }
 
 double Gpu::measure_pcie(void* scratch, size_t n) {
@@ -1005,8 +1044,8 @@ void Gpu::copy_words(const void* src, void* dst, size_t n) {
   LAUNCHED();
 }
 
-void Gpu::matmul(const Mat& m, const Act& x, int T, float* out) {
-  if (!densil::matmul(d->s, m, x, T, out)) fail(DENSIL_UNSUPPORTED, "format " + std::to_string(uint32_t(m.enc)));
+void Gpu::matmul(const Mat& m, const Act& x, const Span& t, float* out) {
+  if (!densil::matmul(d->s, m, x, t, out)) fail(DENSIL_UNSUPPORTED, "format " + std::to_string(uint32_t(m.enc)));
   LAUNCHED();
 }
 void Gpu::vec(const Vec& v, const Act& x, float* tmp) {
@@ -1075,13 +1114,13 @@ void Gpu::attend(const Attn& a, const Refs& r, const float* q, const float* gate
   });
   LAUNCHED();
 }
-void Gpu::kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n) {
-  const int blocks = p.layers * p.heads * n;
+void Gpu::kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n, int first, int layers) {
+  const int blocks = layers * p.heads * n;
   if (!blocks) return;
   by_dim(p.dim, [&](auto dim) {
     constexpr int N = decltype(dim)::value;
-    if (p.q8) k_kv_store<true, N><<<blocks, N / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.global, r.stride, src, n);
-    else k_kv_store<false, N><<<blocks, N / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.local, r.stride, src, n);
+    if (p.q8) k_kv_store<true, N><<<blocks, N / 4, 0, d->s>>>(args(p, first, 0), p.layer_rows(), r.batch->token, r.global, r.stride, src, n);
+    else k_kv_store<false, N><<<blocks, N / 4, 0, d->s>>>(args(p, first, 0), p.layer_rows(), r.batch->token, r.local, r.stride, src, n);
   });
   LAUNCHED();
 }
@@ -1112,11 +1151,11 @@ void Gpu::linear(const StatePool& p, int layer, const Linear& w, const Refs& r, 
   k_linear<<<p.heads * seqs, LW * 32, 0, d->s>>>(a, w.decay, w.bias, w.norm, w.eps, r.batch, in + size_t(p.channels()) * T, ctl, T, out);
   LAUNCHED();
 }
-void Gpu::linear_commit(const StatePool& p, int slot, const uint32_t* src, int n) {
-  const LinearArgs a = args(p, 0);
-  uint8_t* to = p.slots + p.slot_bytes() * slot;
-  k_linear_commit<<<p.layers * p.heads, LW * 32, 0, d->s>>>(a, p.layer_bytes(), to, src, n);
-  k_linear_shift<<<256, 256, 0, d->s>>>(a, p.layer_bytes(), to, src, n, p.layers);
+void Gpu::linear_commit(const StatePool& p, int slot, const uint32_t* src, int n, int first, int layers) {
+  const LinearArgs a = args(p, first);
+  uint8_t* to = p.slots + p.slot_bytes() * slot + p.layer_bytes() * first;
+  k_linear_commit<<<layers * p.heads, LW * 32, 0, d->s>>>(a, p.layer_bytes(), to, src, n);
+  k_linear_shift<<<256, 256, 0, d->s>>>(a, p.layer_bytes(), to, src, n, layers);
   LAUNCHED();
 }
 void Gpu::copy(void* dst, const void* src, size_t n) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, d->s)); }
@@ -1131,8 +1170,8 @@ void Gpu::keep(const float* x, int T, int t, const StatePool& p, int slot) {
   LAUNCHED();
 }
 
-void Gpu::normalize(const float* x, const float* w, float eps, int n, int T, float* out) {
-  k_normalize<<<T, VB, 0, d->s>>>(x, w, eps, n, T, out);
+void Gpu::normalize(const float* x, const float* w, float eps, int n, const Span& t, float* out) {
+  k_normalize<<<t.count, VB, 0, d->s>>>(x + t.first, w, eps, n, t.stride, out, t.out);
   LAUNCHED();
 }
 void Gpu::matmul_bf16(const uint8_t* m, int rows, int cols, const float* x, int T, float* out) {
@@ -1299,5 +1338,62 @@ void Gpu::stream_release() {
   ++d->cur;
 }
 void Gpu::take_copied(uint64_t& t, uint64_t& b) { d->copy.take(t, b); }
+
+void Gpu::feed_start(uint8_t* const slot[2], size_t bytes) {
+  stream_start({}, slot);
+  for (int i = 0; i < 2; ++i) d->slot[i] = slot[i];
+  d->slot_bytes = bytes, d->room = 0, d->turn = 0;
+  for (auto& to : d->saving.to) to = nullptr;  // 途中でやめた回の残りは捨てる
+}
+uint8_t* Gpu::feed_room(size_t n) {
+  if (n > d->slot_bytes) fail(DENSIL_INVALID, tr("the transfer buffer is too small", "転送用の領域が足りません"));
+  if (d->room + n > d->slot_bytes) {
+    CK(cudaEventRecord(d->used[d->turn], d->s));  // この段を使う計算は、すべて投入してある
+    cudaStreamQuery(d->s);
+    d->turn ^= 1, d->room = 0;
+    CK(cudaStreamWaitEvent(d->c, d->used[d->turn]));
+  }
+  uint8_t* const p = d->slot[d->turn] + d->room;
+  d->room += pages(n);
+  return p;
+}
+void Gpu::feed(void* dst, const void* pinned, size_t n) {
+  d->copy.begin(d->c);
+  CK(cudaMemcpyAsync(dst, pinned, n, cudaMemcpyHostToDevice, d->c));
+  d->copy.end(d->c, n);
+}
+void Gpu::feed_ready() {
+  CK(cudaEventRecord(d->copied[0], d->c));
+  cudaStreamQuery(d->c);
+  end_span();  // 重みを待つ間は、計算時間に数えない
+  CK(cudaStreamWaitEvent(d->s, d->copied[0]));
+  begin_span();
+}
+
+void Gpu::save(void* to, const void* from, size_t n) {
+  auto& v = d->saving;
+  if (n > v.bytes) {
+    save_end();
+    for (auto* p : v.p) cudaFreeHost(p);
+    v.p.clear(), v.bytes = 0;
+    for (size_t i = 0; i < std::size(v.done); ++i) {
+      uint8_t* p;
+      if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) fail(DENSIL_NO_MEMORY, tr("could not allocate pinned memory: ", "固定メモリを ") + std::to_string(n >> 20) + tr(" MiB", " MiB 確保できません"));
+      v.p.push_back(p);
+    }
+    v.bytes = n;
+  }
+  const int i = v.at;
+  v.at = (i + 1) % int(std::size(v.done));
+  d->finish_save(i);
+  // コピー命令は使わない。Windows では、計算を待つ間、後から投入した重みの転送まで止めてしまう
+  copy_words(from, v.p[size_t(i)], n / 4);
+  CK(cudaEventRecord(v.done[i], d->s));
+  cudaStreamQuery(d->s);
+  v.to[i] = to, v.n[i] = n;
+}
+void Gpu::save_end() {
+  for (size_t i = 0; i < std::size(d->saving.done); ++i) d->finish_save(int(i));
+}
 
 }  // namespace densil

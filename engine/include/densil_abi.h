@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 9u
+#define DENSIL_ABI_VERSION 10u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -176,6 +176,8 @@ typedef struct densil_config {
   float temp_beta, temp_origin;  // Q に 1 + temp_beta * ln(1 + ⌊位置 / temp_origin⌋) を掛ける。0 なら掛けない
   // window が 0 の層の、KV のヘッド数とヘッドの次元。0 なら n_kv_head と head_dim と同じ
   uint32_t global_kv_heads, global_head_dim;
+  uint32_t max_read;      // densil_read_submit で 1 度に読むトークン数の上限。0 なら使わない
+  uint32_t reserved;
 } densil_config;
 
 // 1 つの系列の、確定した KV。表の i 番目は、位置 256i〜256i+255 を持つブロックの番号。
@@ -235,6 +237,16 @@ typedef struct densil_commit {
   uint32_t reserved;
 } densil_commit;
 
+// 系列の続きを、まとめて読む。ステップと違い、重みを 1 度読むだけで、より多くのトークンを進める。
+// 計算の途中で KV と状態に書くので、densil_step_commit は呼ばない。やめたか失敗したときは、読んでいた系列の
+// 状態と、seq.length 以降の KV、save_to の状態が壊れている。
+typedef struct densil_read {
+  const densil_commit* seqs;  // tokens は、続けて読むトークンの番号そのもの。表は length + n_tokens までそろえる
+  const densil_pick* picks;   // token は seqs の添字(昇順)。その系列の、最後のトークンの次を選ぶ
+  uint32_t n_seqs, n_picks;
+  uint32_t n_masks, flags;    // densil_step と同じ
+} densil_read;
+
 typedef struct densil_draft {
   densil_seq seq;
   uint32_t token;  // まだ本体に渡していない、確定済みの最後のトークン。位置は seq.length
@@ -248,6 +260,8 @@ typedef struct densil_info {
   uint64_t vram_used, vram_budget, pinned_used, shared_used;
   double pcie_peak;        // 単独で測った PCIe の転送速度(バイト/秒)。転送することのないエンジンでは 0
   uint32_t threads, avx_vnni;
+  uint32_t max_read;       // 使える max_read。転送用の領域に重みを小分けにして置けない配置では 0
+  uint32_t reserved;
 } densil_info;
 
 // densil_engine_create からの累積値。差を取って使う。
@@ -274,7 +288,7 @@ typedef struct densil_layer_time {
 
 static_assert(sizeof(densil_layer) == 28, "densil_layer");
 static_assert(sizeof(densil_draft_config) == 80, "densil_draft_config");
-static_assert(sizeof(densil_config) == 192, "densil_config");
+static_assert(sizeof(densil_config) == 200, "densil_config");
 static_assert(sizeof(densil_tensor) == 40, "densil_tensor");
 static_assert(sizeof(densil_seq) == 32, "densil_seq");
 static_assert(sizeof(densil_token) == 12, "densil_token");
@@ -283,8 +297,9 @@ static_assert(sizeof(densil_pick) == 32, "densil_pick");
 static_assert(sizeof(densil_step) == 48, "densil_step");
 static_assert(sizeof(densil_output) == 8, "densil_output");
 static_assert(sizeof(densil_commit) == 56, "densil_commit");
+static_assert(sizeof(densil_read) == 32, "densil_read");
 static_assert(sizeof(densil_draft) == 40, "densil_draft");
-static_assert(sizeof(densil_info) == 368, "densil_info");
+static_assert(sizeof(densil_info) == 376, "densil_info");
 static_assert(sizeof(densil_stats) == 128, "densil_stats");
 static_assert(sizeof(densil_layer_time) == 40, "densil_layer_time");
 
@@ -307,6 +322,8 @@ DENSIL_API densil_status densil_engine_ready(densil_engine* e);
 
 // 1 ステップを投入してすぐ戻る。同時に投入できるのは 1 つまで。KV は変わらない。
 DENSIL_API densil_status densil_step_submit(densil_engine* e, const densil_step* step, uint64_t* ticket);
+// まとめて読む計算を投入してすぐ戻る。mask、cancel、wait はステップと同じ。
+DENSIL_API densil_status densil_read_submit(densil_engine* e, const densil_read* read, uint64_t* ticket);
 // 語彙のうち選んでよいトークンのビット列を、n_masks 個続けて渡す。n_words = n_masks * ceil(vocab / 32)。
 DENSIL_API densil_status densil_step_mask(densil_engine* e, uint64_t ticket, const uint32_t* bits, uint32_t n_words);
 // 残りの計算をやめる。wait は DENSIL_CANCELLED を返す。すでに終わっていれば何もしない。

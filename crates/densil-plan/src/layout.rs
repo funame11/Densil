@@ -9,6 +9,8 @@ use densil_format::dnst::{Draft, Entry, Index};
 
 /// 1 回にまとめて計算するトークン数の上限。
 pub const MAX_BATCH: u32 = 64;
+/// 長い入力を、重みを 1 度読む間にまとめて計算するトークン数の上限。
+pub const MAX_READ: u32 = 256;
 /// KV を管理する単位(トークン数)。
 pub const KV_BLOCK: u32 = 256;
 /// 送り先を交互に使うための段数。
@@ -58,8 +60,8 @@ impl Shape {
         let global_blocks = tokens.div_ceil(KV_BLOCK).max(sequences);
         let window = c.layers.iter().filter_map(|l| l.window);
         let window = window.chain(draft.map(|d| d.window)).max().unwrap_or(0);
-        // 1 つの系列が範囲内に持つブロックは、端の 2 つを含めてこの数まで
-        let each = (window / KV_BLOCK + 2).min(context.div_ceil(KV_BLOCK));
+        // 1 つの系列が、MAX_READ トークンを計算する間に使うブロックは、端の 2 つを含めてこの数まで
+        let each = (window.div_ceil(KV_BLOCK) + 2).min(context.div_ceil(KV_BLOCK));
         Ok(Self {
             context,
             sequences,
@@ -162,8 +164,8 @@ impl Sizes {
             .tensors
             .iter()
             .chain(draft.iter().flat_map(|d| &d.tensors));
-        let uses_sums = all.any(|t| t.encoding.uses_sums());
-        let sums = u64::from(widest(c)) / 32 * u64::from(MAX_BATCH) * 4;
+        let sums = all.any(|t| t.encoding.uses_sums());
+        let mtp = draft.is_some_and(|d| d.config.kind == Drafter::Mtp);
         let table = |t: &&Entry| DraftKind::parse(&t.name).is_some_and(|k| k.0.in_ram());
         let bytes = |ram: bool| -> u64 {
             let all = draft.iter().flat_map(|d| &d.tensors);
@@ -177,9 +179,9 @@ impl Sizes {
             attn_total: (0..c.n_layer()).map(attn).sum(),
             head: get(TensorKind::Output, None) + get(TensorKind::OutputNorm, None),
             embedding: get(TensorKind::TokenEmbd, None) + bytes(true),
-            draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape, c)),
+            draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape, c, sums)),
             kv: kv_bytes(c, shape),
-            work: work_bytes(c, shape) + if uses_sums { sums } else { 0 },
+            work: work_bytes(c, shape, sums, mtp),
             state: state_bytes(c),
         }
     }
@@ -268,7 +270,7 @@ fn widest(c: &ModelConfig) -> u32 {
 }
 
 /// ドラフターの KV と、ドラフターがあるときだけ増える作業領域。
-fn draft_bytes(d: &DraftConfig, s: Shape, c: &ModelConfig) -> u64 {
+fn draft_bytes(d: &DraftConfig, s: Shape, c: &ModelConfig, sums: bool) -> u64 {
     let t = u64::from(MAX_BATCH);
     if d.kind == Drafter::Mtp {
         let (dim, width) = (u64::from(d.head_dim), u64::from(d.d_model));
@@ -298,12 +300,21 @@ fn draft_bytes(d: &DraftConfig, s: Shape, c: &ModelConfig) -> u64 {
     );
     // Q、K、V の幅は本体より大きいことがある
     let qkv = u64::from((d.n_head + 2 * d.n_kv_head) * d.head_dim);
-    let floats = features + taps + qkv + u64::from(3 * d.d_ff);
-    kv + floats * t * 4 + features * t * 2
+    let floats = taps + qkv + u64::from(3 * d.d_ff);
+    // 本体の中間特徴。まとめて読むときは、INT8 で置く
+    let kept = (features * t * 4).max(input_bytes(features, MAX_READ.into(), sums) + PAGE);
+    kv + floats * t * 4 + kept + input_bytes(features, t, sums)
 }
 
-pub fn work_bytes(c: &ModelConfig, s: Shape) -> u64 {
-    let t = u64::from(MAX_BATCH);
+/// 行列の入力の大きさ。`width` 個の INT8 と、256 個ごとの和と倍率。一部の形式では、32 個ごとの和も使う。
+fn input_bytes(width: u64, tokens: u64, sums: bool) -> u64 {
+    let groups = width.div_ceil(GROUP as u64) * tokens;
+    groups * (GROUP as u64 + 8 + if sums { 32 } else { 0 })
+}
+
+/// `sums` は、32 個ごとの和を使う形式があるか。`mtp` は、付属の MTP を使うか。
+fn work_bytes(c: &ModelConfig, s: Shape, sums: bool, mtp: bool) -> u64 {
+    let (t, r) = (u64::from(MAX_BATCH), u64::from(MAX_READ));
     let (d, ff, q, kv) = (
         u64::from(c.d_model),
         u64::from(c.d_ff),
@@ -314,12 +325,31 @@ pub fn work_bytes(c: &ModelConfig, s: Shape) -> u64 {
     let (into, out) = c
         .linear
         .map_or((0, 0), |l| (l.channels() + l.width(), l.width()));
-    let quantized = widest * t + widest / GROUP as u64 * t * 8;
-    // 隠れ状態、正規化の途中、FFN の出力 / QKV とゲート、Q、Attention の出力 / gate と up、その積
-    let floats = 3 * d + (2 * q + 2 * kv).max(into.into()) + 2 * q.max(out.into()) + 3 * ff;
     let vocab = u64::from(c.vocab);
-    // 補正前後のロジットと、サンプリングのための整列と累積和
-    let logits = (vocab * 8 + 40_000) * u64::from(s.picks) + vocab * 40;
+    // 行列の入力、隠れ状態、正規化の途中、FFN の出力。その後ろに、補正前後のロジット
+    let step = input_bytes(widest, t, sums) + 3 * d * t * 4;
+    let logits = vocab * 8 * u64::from(s.picks);
+    // まとめて読むときは、同じ領域を、行列の入力 2 つ、FFN の出力、正規化の途中に使う。隠れ状態と、
+    // MTP に渡す埋め込みは、ロジットを求める間も残す
+    let middle = ff.max(q.max(out.into()) * t / r + GROUP as u64);
+    let whole = d * r * 4;
+    let read = input_bytes(d, r, sums) + input_bytes(middle, r, sums);
+    let read = read
+        + if c.structure.post_norm {
+            2 * whole
+        } else {
+            whole
+        };
+    let kept = if mtp { 2 * whole } else { whole };
+    let shared = (step + logits).max(step.max(read) + kept);
+    // QKV とゲート、Q、Attention の出力 / gate と up、その積
+    let floats =
+        (2 * q + 2 * kv).max(into.into()) + 2 * q.max(out.into()) + 3 * ff.max(4 * GROUP as u64);
+    // サンプリングのための整列と累積和
+    let sampler = 40_000 * u64::from(s.picks) + vocab * 40;
+    // まとめて読むときの、範囲ごとの表
+    let tables = (r / t + 2 * u64::from(s.sequences))
+        * u64::from(6 * 1024 + 8 * s.context.div_ceil(KV_BLOCK));
     let states = state_bytes(c) * u64::from(s.sequences) + linear_work_bytes(c);
-    quantized + floats * t * 4 + logits + states + (16 << 20)
+    shared + floats * t * 4 + sampler + tables + states + (16 << 20)
 }

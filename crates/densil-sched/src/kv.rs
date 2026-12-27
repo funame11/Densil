@@ -53,6 +53,8 @@ pub struct Track {
     state: u32,
     /// 通るときに状態を残す長さ。昇順。
     marks: Vec<usize>,
+    /// ほかの入力と分かれるので、通り過ぎずに 1 度止まる長さ。
+    stop: usize,
     /// 次の記録で残す、状態の長さと番号。
     saving: Option<(usize, u32)>,
 }
@@ -65,6 +67,7 @@ impl Default for Track {
             local: Vec::new(),
             state: NONE,
             marks: Vec::new(),
+            stop: 0,
             saving: None,
         }
     }
@@ -133,7 +136,7 @@ impl Kv {
     /// 長さ `n` まで進める系列が、最も多いときに使うブロックの数(グローバル、ローカル)。
     pub fn need(&self, n: usize) -> (u32, u32) {
         let g = n.div_ceil(BLOCK) as u32;
-        (g, g.min(self.limits.window / KV_BLOCK + 2))
+        (g, g.min(self.limits.window.div_ceil(KV_BLOCK) + 2))
     }
 
     /// ブロックの総数(グローバル、ローカル)。
@@ -339,8 +342,12 @@ impl Kv {
         }
     }
 
-    /// 長さ `n` を通るときに、状態を残すようにする。状態のないモデルでは何もしない。
+    /// 長さ `n` までを、ほかの入力が使い回せるようにする。状態のあるモデルでは、通るときに残す。ないモデルでは、
+    /// 進みすぎてローカル層のブロックを返さないよう、そこで 1 度止まる。
     pub fn mark(&self, t: &mut Track, n: usize) {
+        if !self.linear() {
+            t.stop = n;
+        }
         if self.linear()
             && self.limits.saved_states > 0
             && n > t.len()
@@ -350,8 +357,12 @@ impl Kv {
         }
     }
 
-    /// 入力の続きを計算する長さ `n` を、状態を残す長さが 1 つだけ入るところまでに縮める。
+    /// 入力の続きを計算する長さ `n` を、状態を残す長さが 1 つだけ入り、止まる長さを越えないところまでに縮める。
     pub fn span(&self, t: &Track, n: usize) -> usize {
+        let n = match t.stop.checked_sub(t.len()) {
+            None | Some(0) => n,
+            Some(left) => n.min(left),
+        };
         match t.marks.get(1) {
             Some(&m) => n.min(m - 1 - t.len()),
             None => n,
@@ -526,6 +537,7 @@ mod tests {
             vocab: 1000,
             context: 4096,
             max_batch: 64,
+            max_read: 0,
             max_picks: 16,
             max_seqs: 8,
             global_blocks: blocks,

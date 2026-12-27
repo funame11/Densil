@@ -2,8 +2,8 @@
 
 use crate::ffi::{self, Api};
 use crate::{
-    Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, NONE, Output,
-    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_states,
+    Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, NONE, Output, Read,
+    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_read, check_states,
 };
 use densil_core::lang::{self, Lang};
 use densil_core::{
@@ -23,6 +23,8 @@ pub struct NativeConfig {
     pub gpu: String,
     pub context: u32,
     pub max_batch: u32,
+    /// まとめて読むトークン数の上限。使えない配置では、作ったエンジンの [`Limits::max_read`] が 0 になる。
+    pub max_read: u32,
     pub max_picks: u32,
     pub max_seqs: u32,
     pub global_blocks: u32,
@@ -365,12 +367,15 @@ impl Native {
             temp_origin: m.factors.temperature.map_or(0.0, |t| t.1 as f32),
             global_kv_heads: m.global.map_or(0, |g| g.kv),
             global_head_dim: m.global.map_or(0, |g| g.dim),
+            max_read: c.max_read,
+            reserved: 0,
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
         let limits = Limits {
             vocab: m.vocab,
             context: c.context,
             max_batch: c.max_batch,
+            max_read: 0,
             max_picks: c.max_picks,
             max_seqs: c.max_seqs,
             global_blocks: c.global_blocks,
@@ -387,7 +392,7 @@ impl Native {
         let mut e = std::ptr::null_mut();
         // SAFETY: config が指す領域は、呼び出しの間有効。
         let status = unsafe { (api.create)(&config, &mut e) };
-        let n = Self {
+        let mut n = Self {
             h: Arc::new(Handle {
                 e,
                 api,
@@ -398,6 +403,7 @@ impl Native {
             pending: None,
         };
         n.ok(status)?;
+        n.limits.max_read = n.raw_info()?.max_read;
         Ok(n)
     }
 
@@ -433,13 +439,17 @@ impl Native {
         self.ok(unsafe { (self.h.api.tensor_commit)(self.h.e) })
     }
 
-    pub fn info(&self) -> Result<Info> {
+    fn raw_info(&self) -> Result<ffi::Info> {
         let mut i = std::mem::MaybeUninit::<ffi::Info>::zeroed();
         // SAFETY: Info は 0 で埋めた状態が有効な値。
-        let i = unsafe {
+        unsafe {
             self.ok((self.h.api.info)(self.h.e, i.as_mut_ptr()))?;
-            i.assume_init()
-        };
+            Ok(i.assume_init())
+        }
+    }
+
+    pub fn info(&self) -> Result<Info> {
+        let i = self.raw_info()?;
         Ok(Info {
             gpu: text(&i.gpu),
             igpu: text(&i.igpu),
@@ -472,6 +482,17 @@ impl Native {
     }
 }
 
+fn commit(c: &Commit) -> ffi::Commit {
+    ffi::Commit {
+        seq: seq(&c.seq),
+        tokens: c.tokens.as_ptr(),
+        n_tokens: c.tokens.len() as u32,
+        save_at: c.save.map_or(0, |s| s.at),
+        save_to: c.save.map_or(NONE, |s| s.to),
+        reserved: 0,
+    }
+}
+
 fn seq(s: &SeqView) -> ffi::Seq {
     ffi::Seq {
         global_blocks: s.global.as_ptr(),
@@ -483,18 +504,37 @@ fn seq(s: &SeqView) -> ffi::Seq {
     }
 }
 
+impl Native {
+    fn check_idle(&self) -> Result<()> {
+        match self.pending {
+            Some(_) => Err(Error::invalid(pick(
+                "the previous step has not finished",
+                "前のステップが終わっていません",
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// 投入できた計算を覚える。
+    fn started(&mut self, ticket: u64, picks: usize, logits: bool, masks: u32) -> Ticket {
+        self.h.running.store(ticket, Ordering::Release);
+        self.pending = Some(Pending {
+            ticket: Ticket(ticket),
+            picks,
+            logits,
+            needs_mask: masks > 0,
+        });
+        Ticket(ticket)
+    }
+}
+
 impl Backend for Native {
     fn limits(&self) -> Limits {
         self.limits
     }
 
     fn submit(&mut self, step: &Step) -> Result<Ticket> {
-        if self.pending.is_some() {
-            return Err(Error::invalid(pick(
-                "the previous step has not finished",
-                "前のステップが終わっていません",
-            )));
-        }
+        self.check_idle()?;
         check(step, self.limits)?;
         let seqs: Vec<_> = step.seqs.iter().map(seq).collect();
         let c = ffi::Step {
@@ -511,14 +551,25 @@ impl Backend for Native {
         let mut t = 0;
         // SAFETY: エンジンは戻る前に、渡した内容をすべて写し取る。
         self.ok(unsafe { (self.h.api.submit)(self.h.e, &c, &mut t) })?;
-        self.h.running.store(t, Ordering::Release);
-        self.pending = Some(Pending {
-            ticket: Ticket(t),
-            picks: step.picks.len(),
-            logits: step.logits,
-            needs_mask: step.masks > 0,
-        });
-        Ok(Ticket(t))
+        Ok(self.started(t, step.picks.len(), step.logits, step.masks))
+    }
+
+    fn submit_read(&mut self, read: &Read) -> Result<Ticket> {
+        self.check_idle()?;
+        check_read(read, self.limits)?;
+        let seqs: Vec<_> = read.seqs.iter().map(commit).collect();
+        let c = ffi::Read {
+            seqs: seqs.as_ptr(),
+            picks: read.picks.as_ptr(),
+            n_seqs: seqs.len() as u32,
+            n_picks: read.picks.len() as u32,
+            n_masks: read.masks,
+            flags: 0,
+        };
+        let mut t = 0;
+        // SAFETY: エンジンは戻る前に、渡した内容をすべて写し取る。
+        self.ok(unsafe { (self.h.api.submit_read)(self.h.e, &c, &mut t) })?;
+        Ok(self.started(t, read.picks.len(), false, read.masks))
     }
 
     fn set_mask(&mut self, ticket: Ticket, bits: &[u32]) -> Result<()> {
@@ -566,17 +617,7 @@ impl Backend for Native {
         for c in commits {
             check_commit(c, self.limits)?;
         }
-        let v: Vec<_> = commits
-            .iter()
-            .map(|c| ffi::Commit {
-                seq: seq(&c.seq),
-                tokens: c.tokens.as_ptr(),
-                n_tokens: c.tokens.len() as u32,
-                save_at: c.save.map_or(0, |s| s.at),
-                save_to: c.save.map_or(NONE, |s| s.to),
-                reserved: 0,
-            })
-            .collect();
+        let v: Vec<_> = commits.iter().map(commit).collect();
         // SAFETY: v が指す領域は、呼び出しの間有効。
         self.ok(unsafe { (self.h.api.commit)(self.h.e, ticket.0, v.as_ptr(), v.len() as u32) })
     }
