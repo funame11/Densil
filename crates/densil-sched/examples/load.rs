@@ -14,6 +14,10 @@ fn forget(p: &Path) {
             .open(p),
     );
 }
+/// ほかの OS では、キャッシュを残したまま測る。
+#[cfg(not(windows))]
+fn forget(_: &Path) {}
+
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().skip(1).collect();
     let path = Path::new(&a[0]);
@@ -23,7 +27,6 @@ fn main() -> Result<()> {
         .find_map(|x| x.strip_prefix("rounds="))
         .map_or(1, |n| n.parse().unwrap());
     for _ in 0..rounds {
-        #[cfg(windows)]
         if cold {
             forget(path);
         }
