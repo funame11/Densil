@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/ABI.md">日本語</a></sub>
 
-# C ABI v10
+# C ABI v11
 
 The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). The types and functions are declared in `engine/include/densil_abi.h`; this document sets the rules for using them.
 
@@ -15,7 +15,7 @@ The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). T
 |---|---|---|
 | `densil_engine` | The caller gets it from `create` and frees it exactly once with `destroy` | — |
 | Pointers passed in (inputs to `submit`, `commit` and so on) | Caller | The call only. The engine copies the data before returning |
-| Memory returned by `tensor_begin` | Engine | Until the next `tensor_commit`. The caller writes `bytes` bytes |
+| Memory returned by `tensor_begin` | Engine | Until that memory is passed to `tensor_commit`. The caller writes `bytes` bytes |
 | Destinations for `wait`, `info`, `stats`, `timeline` | Caller | The call only |
 | The `last_error` string | Engine | Until the next failure on the same thread |
 
@@ -66,7 +66,7 @@ Only Rust reads `.dnst`. The engine never touches files.
 ## Call order
 
 1. `create`
-2. For each tensor: `tensor_begin` → write → `tensor_commit`. Any order; each tensor exactly once
+2. For each tensor: `tensor_begin` → write → `tensor_commit` with the same memory. Any order; each tensor exactly once. Several may be open at a time and written from any thread, but the two functions are called from one thread. The integrated GPU is set up in the background meanwhile, so `info` does not report it until `ready`
 3. `ready`
 4. For each step: `submit` → (`mask`, if `n_masks` is 1 or more) → `wait` → (`commit`, to keep results in the KV cache). Long inputs can use `read_submit` → (`mask`) → `wait` instead
 5. Between steps, as needed: `draft_run`, `kv_copy`, `set_places`

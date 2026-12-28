@@ -86,8 +86,10 @@ Pool::Pool(std::vector<uint64_t> cpus) : cpus_(std::move(cpus)) {
   for (size_t i = 1; i < cpus_.size(); ++i)
     threads_.emplace_back([this, cpu = cpus_[i]] {
       pin(cpu);
-      while (!stop_.load(std::memory_order_acquire)) {
+      for (;;) {
+        // 番号を先に読む。逆だと、stop_ を見た直後に片付けが始まったとき、進んだ後の番号で眠ってしまう
         const uint64_t t = ticket_.load(std::memory_order_acquire);
+        if (stop_.load(std::memory_order_acquire)) return;
         if (uint32_t(t)) work();
         else if (awake_.load(std::memory_order_relaxed)) _mm_pause();
         else ticket_.wait(t, std::memory_order_acquire);

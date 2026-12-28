@@ -266,7 +266,7 @@ struct Handle {
     }
     if (w.create(c, &e)) return;
     EXPECT_EQ(densil_engine_ready(e), DENSIL_INVALID) << "重みがそろう前は断る";
-    ok(w.load(e));
+    ok(o.igpu ? w.load_together(e) : w.load(e));  // 渡し方を変えても、結果は同じ
   }
   ~Handle() { densil_engine_destroy(e); }
   static constexpr uint32_t BLOCKS = 13;

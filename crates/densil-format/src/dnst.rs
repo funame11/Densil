@@ -1,5 +1,6 @@
 //! `.dnst` の読み書き。形式の定義は docs/FORMAT.md にある。
 
+use crate::ahead::{self, Input, Outcome, Queue, Waiting};
 use crate::tokenizer::TokenizerSpec;
 use densil_core::{
     DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, pick, tr,
@@ -362,7 +363,7 @@ pub struct Dnst {
     pub path: PathBuf,
 }
 
-fn read_at(f: &File, mut b: &mut [u8], mut at: u64) -> std::io::Result<()> {
+pub(crate) fn read_at(f: &File, mut b: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !b.is_empty() {
         #[cfg(windows)]
         let n = std::os::windows::fs::FileExt::seek_read(f, b, at)?;
@@ -394,7 +395,7 @@ fn check_len(name: &str, b: &Blob, out: &[u8]) -> Result<()> {
     )))
 }
 
-fn matches(b: &Blob, data: &[u8]) -> bool {
+pub(crate) fn matches(b: &Blob, data: &[u8]) -> bool {
     let got = blake3::Hasher::new().update_rayon(data).finalize();
     got.to_hex().as_str() == b.blake3
 }
@@ -409,12 +410,73 @@ fn changed(s: &Source, at: &Path) -> Error {
     ))
 }
 
+fn damaged(name: &str) -> Error {
+    Error::format(tr!(
+        "{name} does not match its checksum. The file is damaged",
+        "{name} のチェックサムが一致しません。ファイルが壊れています"
+    ))
+}
+
 fn open_source(s: &Source, at: &Path) -> Result<File> {
     let io = |e| Error::io(s.path.display(), e);
     let f = File::open(&s.path).map_err(io)?;
     match f.metadata().map_err(io)?.len() == s.size {
         true => Ok(f),
         false => Err(changed(s, at)),
+    }
+}
+
+/// [`Dnst::read_ahead`] が開くファイル。
+pub struct Inputs {
+    file: Input,
+    source: Option<Input>,
+}
+
+/// [`Dnst::read_ahead`] で、続けて読むテンソルを受け取る。
+pub struct Ahead<'a> {
+    file: &'a Dnst,
+    inputs: &'a Inputs,
+    queue: Queue<'a>,
+}
+
+/// 読んでいる途中のテンソル。
+pub struct Reading<'a> {
+    file: &'a Dnst,
+    entry: &'a Entry,
+    wait: Waiting,
+}
+
+impl<'a> Ahead<'a> {
+    /// 読み始めて、すぐ戻る。
+    pub fn push(&self, t: &'a Entry, out: &'a mut [u8]) -> Result<Reading<'a>> {
+        check_len(&t.name, &t.blob, out)?;
+        let blob = [(t.blob.offset, out.len())];
+        let wait = match &self.inputs.source {
+            Some(s) if !t.from.is_empty() => {
+                let spans: Vec<_> = t.from.iter().map(|p| (p.offset, p.len as usize)).collect();
+                self.queue.push(s, t, &spans, out)
+            }
+            _ => self.queue.push(&self.inputs.file, t, &blob, out),
+        };
+        Ok(Reading {
+            file: self.file,
+            entry: t,
+            wait,
+        })
+    }
+}
+
+impl Reading<'_> {
+    /// 読み終えて、チェックサムを確かめるまで待つ。
+    pub fn wait(self) -> Result<()> {
+        let (d, t) = (self.file, self.entry);
+        let source = d.index.source.as_ref().filter(|_| !t.from.is_empty());
+        match (self.wait.wait(), source) {
+            (Outcome::Good, _) => Ok(()),
+            (Outcome::Wrong, Some(s)) => Err(changed(s, &d.path)),
+            (Outcome::Wrong, None) => Err(damaged(&t.name)),
+            (Outcome::Failed(e), s) => Err(Error::io(s.map_or(&d.path, |s| &s.path).display(), e)),
+        }
     }
 }
 
@@ -511,14 +573,33 @@ impl Dnst {
         Ok(v)
     }
 
+    /// `f` が動いている間、`Ahead` に入れたテンソルを順に読む。
+    /// `direct` なら OS のキャッシュを通さない。初めて読むときは速いが、次に読むときのためには残らない。
+    pub fn read_ahead<'a, T>(
+        &'a self,
+        direct: bool,
+        inputs: &'a mut Option<Inputs>,
+        f: impl FnOnce(Ahead<'a>) -> Result<T>,
+    ) -> Result<T> {
+        let source = self.index.source.as_ref();
+        let inputs = &*inputs.insert(Inputs {
+            file: Input::open(&self.path, direct)?,
+            source: source.map(|s| Input::open(&s.path, direct)).transpose()?,
+        });
+        ahead::run(|queue| {
+            f(Ahead {
+                file: self,
+                inputs,
+                queue,
+            })
+        })
+    }
+
     fn read_blob(&self, name: &str, b: &Blob, out: &mut [u8]) -> Result<()> {
         check_len(name, b, out)?;
         read_all(&self.file, out, b.offset).map_err(|e| Error::io(self.path.display(), e))?;
         if !matches(b, out) {
-            return Err(Error::format(tr!(
-                "{name} does not match its checksum. The file is damaged",
-                "{name} のチェックサムが一致しません。ファイルが壊れています"
-            )));
+            return Err(damaged(name));
         }
         Ok(())
     }
@@ -535,10 +616,22 @@ impl Dnst {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::convert::tests::tiny;
     use proptest::prelude::*;
+
+    /// すべてのテンソルを、続けて読む。
+    pub(crate) fn read_together(d: &Dnst, direct: bool) -> Result<Vec<Vec<u8>>> {
+        let all = d.index.tensors.iter();
+        let mut out: Vec<_> = all.map(|t| vec![0; t.blob.len as usize]).collect();
+        d.read_ahead(direct, &mut None, |a| {
+            let all = d.index.tensors.iter().zip(&mut out);
+            let all: Vec<_> = all.map(|(t, b)| a.push(t, b)).collect::<Result<_>>()?;
+            all.into_iter().try_for_each(Reading::wait)
+        })?;
+        Ok(out)
+    }
 
     #[test]
     fn round_trip() {
@@ -550,6 +643,10 @@ mod tests {
             assert_eq!(t.blob.offset % ALIGN, 0);
             let got = d.read(t).unwrap();
             assert_eq!(got.len(), want[&t.name], "{}", t.name);
+        }
+        let one: Vec<_> = d.index.tensors.iter().map(|t| d.read(t).unwrap()).collect();
+        for direct in [false, true] {
+            assert_eq!(read_together(&d, direct).unwrap(), one);
         }
         assert_eq!(d.tokenizer().unwrap().tokens.len(), 32);
         assert!(!dir.path().join("m.dnst.partial").exists());
@@ -577,7 +674,9 @@ mod tests {
             let Ok(d) = Dnst::open(&broken) else {
                 return false;
             };
-            d.tokenizer().is_ok() && d.index.tensors.iter().all(|t| d.read(t).is_ok())
+            let one = d.index.tensors.iter().all(|t| d.read(t).is_ok());
+            assert_eq!(read_together(&d, false).is_ok(), one);
+            d.tokenizer().is_ok() && one
         };
         assert!(all_ok(&good));
         for (off, len) in used {

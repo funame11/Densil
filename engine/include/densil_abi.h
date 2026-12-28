@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 10u
+#define DENSIL_ABI_VERSION 11u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -314,9 +314,9 @@ DENSIL_API const char* densil_last_error(void);
 DENSIL_API densil_status densil_engine_create(const densil_config* config, densil_engine** out);
 DENSIL_API void densil_engine_destroy(densil_engine* e);
 
-// tensors に挙げた重みを、1 つずつ渡す。順序は問わない。begin が返す領域に書き、commit で確定する。
+// tensors に挙げた重みを渡す。順序は問わず、いくつ同時に書いてもよい。begin が返す領域に書き、その領域を commit に渡して確定する。
 DENSIL_API densil_status densil_tensor_begin(densil_engine* e, const densil_tensor* t, void** dst);
-DENSIL_API densil_status densil_tensor_commit(densil_engine* e);
+DENSIL_API densil_status densil_tensor_commit(densil_engine* e, void* dst);
 // すべての重みがそろったことを確かめ、計算を始められる状態にする。
 DENSIL_API densil_status densil_engine_ready(densil_engine* e);
 

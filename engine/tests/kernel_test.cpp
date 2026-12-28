@@ -610,6 +610,19 @@ TEST(Sampling, FollowsTheFilteredDistribution) {
   }
 }
 
+// 計算を終えた直後に片付けても、眠ったままのスレッドが残らない。
+TEST(Memory, PoolsStopRightAfterWork) {
+  const std::vector<uint64_t> cpus(8, 0);
+  for (int i = 0; i < 20000; ++i) {
+    std::atomic<int> sum = 0;
+    {
+      Pool p(cpus);
+      if (i % 2) p.each(16, 1, [&](int a, int) { sum += a; });
+    }
+    ASSERT_EQ(sum, i % 2 ? 120 : 0);
+  }
+}
+
 TEST(Memory, BudgetsAreEnforced) {
   Gpu g;
   uint8_t *a, *b;

@@ -92,6 +92,19 @@ The 8 prompts of `bench` (about 50–70 input tokens each). 48 output tokens for
 - Input that arrives while another request is generating still shares its steps, 64 tokens or fewer at a time, so it is no faster than before.
 - The comparison with llama.cpp has not been repeated since the change.
 
+### Startup time
+
+Measured on 2026-12-28: from opening the `.dnst` file until the model can compute (context 8,192). The SSD is NVMe and reads up to 5 GB/s.
+
+| Model | Read | Before | After |
+|---|---|---|---|
+| Qwen3.8 27B IQ3_S | 13.1 GB | 10.9–14.4 s | **4.9 s** |
+| Muse Glimmer 30B | 16.2 GB | 12.5–13.1 s | **4.7 s** |
+| Qwen3 8B Q4_K_M, still cached by the OS | 5.0 GB | 1.9 s | **1.3 s** |
+
+- The first start after the PC has been idle takes about 2 seconds longer, before and after the change. That time goes into detecting the hardware.
+- Reading alone takes about 3 seconds of the 5, so a faster SSD would help more than further changes.
+
 ## Qwen3.8 27B GSQ-RCO IQ3_XXS
 
 Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use the same GGUF for the main model, with every weight unchanged. The GPU peaked at 55–65 °C.

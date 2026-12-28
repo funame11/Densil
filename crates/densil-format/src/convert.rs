@@ -818,6 +818,7 @@ fn from_hf(m: &HfModel, q: Quant, w: &mut Writer, progress: Progress) -> Result<
 pub(crate) mod tests {
     use super::*;
     use crate::dnst::Dnst;
+    use crate::dnst::tests::read_together;
     use crate::gguf::tests::build;
     use half::f16;
     use std::collections::HashMap;
@@ -979,12 +980,18 @@ pub(crate) mod tests {
             );
             assert_eq!((t.rows, t.cols, t.blob.len), (p.rows, p.cols, p.blob.len));
         }
+        let one: Vec<_> = d.index.tensors.iter().map(|t| d.read(t).unwrap()).collect();
+        for direct in [false, true] {
+            assert_eq!(read_together(&d, direct).unwrap(), one);
+        }
         let t = d.index.tensor(TensorKind::FfnDown, Some(1)).unwrap();
         let at_byte = g.tensor(&t.name).unwrap().range.start;
         all[at_byte] ^= 1;
         std::fs::write(at("m.gguf"), &all).unwrap();
-        let e = d.read(t).unwrap_err().to_string();
-        assert!(e.contains("m.gguf") && e.contains("link.dnst"), "{e}");
+        for e in [d.read(t).unwrap_err(), read_together(&d, true).unwrap_err()] {
+            let e = e.to_string();
+            assert!(e.contains("m.gguf") && e.contains("link.dnst"), "{e}");
+        }
         std::fs::remove_file(at("m.gguf")).unwrap();
         assert!(matches!(
             Dnst::open(&at("link.dnst")),
