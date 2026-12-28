@@ -2,11 +2,14 @@
 
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-28)
+
+Long inputs are read much faster, and models start sooner. Models prepared with 0.2.0 keep working.
 
 - **Long inputs are read 6 to 8 times faster.** Reading 4,096 tokens now takes 10 seconds instead of 63 with Qwen3.8 27B, and 8 instead of 67 with Muse Glimmer 1.5 30B ([measurements](BASELINE.md#speed-of-reading-input)). Short prompts get their first token sooner too. The replies do not change. Input that arrives while another request is generating is read at the same speed as before.
 - **Models start 2 to 3 times faster.** On the PC used for the measurements, Qwen3.8 27B is ready in 5 seconds instead of 11–14, and Muse Glimmer 1.5 30B in 5 instead of 13 ([measurements](BASELINE.md#startup-time)). Every weight is still checked against its checksum.
 - Fixed a rare case where Densil could hang instead of exiting.
+- The download grew from 19 to 32 MB.
 - For developers: the engine ABI is now 11.
 
 ## 0.2.0 (2026-12-25)
