@@ -11,10 +11,14 @@ use densil_core::{
     TensorRole, pick, tr,
 };
 use densil_format::dnst::{Dnst, Entry, Index};
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 読み込みで、先に読んでおく量。
+const AHEAD: u64 = 384 << 20;
 
 /// 起動時に決める設定。担当の値は `densil_plan::Place` と同じ。
 #[derive(Debug, Clone, PartialEq)]
@@ -231,13 +235,40 @@ fn open(gpu: &str) -> Result<(libloading::Library, Api)> {
 
 impl Native {
     /// エンジンを作り、`.dnst` の重みを読み込む。`progress` には読み込んだバイト数を渡す。
-    pub fn load(d: &Dnst, c: &NativeConfig, progress: &mut dyn FnMut(u64)) -> Result<Self> {
-        let fill = &mut |t: &Entry, b: &mut [u8]| {
-            d.read_into(t, b)?;
-            progress(t.blob.len);
+    /// `direct` は [`Dnst::read_ahead`] と同じ。
+    pub fn load(
+        d: &Dnst,
+        c: &NativeConfig,
+        direct: bool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<Self> {
+        let (mut n, list) = Self::prepare(&d.index, c)?;
+        d.read_ahead(direct, &mut None, |ahead| {
+            let (mut open, mut bytes) = (VecDeque::new(), 0);
+            let mut next = list.iter().peekable();
+            while next.peek().is_some() || !open.is_empty() {
+                // 読みかけが AHEAD に届くまで、先を読ませておく
+                while let Some((t, desc)) =
+                    next.next_if(|(t, _)| open.is_empty() || bytes + t.blob.len <= AHEAD)
+                {
+                    let dst = n.tensor_begin(desc)?;
+                    // SAFETY: 領域は tensor_commit まで有効で、それまでに読み終わるのを待つ。途中で
+                    // 失敗しても、エンジンを消すのは read_ahead が戻った後で、読むスレッドはもう終わっている。
+                    let out =
+                        unsafe { std::slice::from_raw_parts_mut(dst.cast(), desc.bytes as usize) };
+                    open.push_back((ahead.push(t, out)?, dst, t.blob.len));
+                    bytes += t.blob.len;
+                }
+                if let Some((reading, dst, len)) = open.pop_front() {
+                    reading.wait()?;
+                    n.tensor_commit(dst)?;
+                    bytes -= len;
+                    progress(len);
+                }
+            }
             Ok(())
-        };
-        Self::build(&d.index, c, fill)
+        })?;
+        n.ready()
     }
 
     /// 重みを `fill` で書き込んで、エンジンを作る。
@@ -246,7 +277,23 @@ impl Native {
         c: &NativeConfig,
         fill: &mut dyn FnMut(&Entry, &mut [u8]) -> Result<()>,
     ) -> Result<Self> {
-        let m = &index.model;
+        let (mut n, list) = Self::prepare(index, c)?;
+        for (t, desc) in &list {
+            let dst = n.tensor_begin(desc)?;
+            // SAFETY: 領域は commit まで、このスレッドだけが使う。
+            fill(t, unsafe {
+                std::slice::from_raw_parts_mut(dst.cast(), desc.bytes as usize)
+            })?;
+            n.tensor_commit(dst)?;
+        }
+        n.ready()
+    }
+
+    /// 重みのないエンジンと、渡すテンソルの一覧。
+    fn prepare<'a>(
+        index: &'a Index,
+        c: &NativeConfig,
+    ) -> Result<(Self, Vec<(&'a Entry, ffi::Tensor)>)> {
         let mut found = index.drafters();
         let draft = found.find(|d| Some(d.config.kind) == c.draft);
         let all = index.tensors.iter().map(|t| (t, false));
@@ -256,13 +303,14 @@ impl Native {
             .iter()
             .map(|&(t, draft)| describe(t, draft))
             .collect::<Result<Vec<_>>>()?;
-        let mut n = Self::create(m, draft.map(|d| &d.config), c, &list)?;
-        for ((t, _), desc) in entries.iter().zip(&list) {
-            n.tensor(desc, |b| fill(t, b))?;
-        }
+        let n = Self::create(&index.model, draft.map(|d| &d.config), c, &list)?;
+        Ok((n, entries.iter().map(|&(t, _)| t).zip(list).collect()))
+    }
+
+    fn ready(self) -> Result<Self> {
         // SAFETY: e は有効。
-        n.ok(unsafe { (n.h.api.ready)(n.h.e) })?;
-        Ok(n)
+        self.ok(unsafe { (self.h.api.ready)(self.h.e) })?;
+        Ok(self)
     }
 
     fn create(
@@ -425,18 +473,17 @@ impl Native {
         })
     }
 
-    fn tensor(
-        &mut self,
-        desc: &ffi::Tensor,
-        fill: impl FnOnce(&mut [u8]) -> Result<()>,
-    ) -> Result<()> {
+    /// テンソルを書き込む領域。`desc.bytes` バイト以上ある。
+    fn tensor_begin(&mut self, desc: &ffi::Tensor) -> Result<*mut c_void> {
         let mut dst: *mut c_void = std::ptr::null_mut();
-        // SAFETY: 引数はすべて有効。成功すれば dst は bytes バイト以上の書き込める領域を指す。
+        // SAFETY: 引数はすべて有効。
         self.ok(unsafe { (self.h.api.tensor_begin)(self.h.e, desc, &mut dst) })?;
-        // SAFETY: 領域は commit まで、このスレッドだけが使う。
-        fill(unsafe { std::slice::from_raw_parts_mut(dst.cast(), desc.bytes as usize) })?;
-        // SAFETY: e は有効。
-        self.ok(unsafe { (self.h.api.tensor_commit)(self.h.e) })
+        Ok(dst)
+    }
+
+    fn tensor_commit(&mut self, dst: *mut c_void) -> Result<()> {
+        // SAFETY: e は有効。dst は、エンジンが返した領域かを確かめる。
+        self.ok(unsafe { (self.h.api.tensor_commit)(self.h.e, dst) })
     }
 
     fn raw_info(&self) -> Result<ffi::Info> {

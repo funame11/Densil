@@ -427,7 +427,12 @@ int Igpu::share(void* p, size_t n) {
   const cl_mem m = clCreateBuffer(d->ctx, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR, pages(n), p, &e);
   CL(e);
   d->bufs.push_back({m, pages(n), nullptr});
-  d->to_cpu(int(d->bufs.size()) - 1);
+  // マップが終わる前に CPU が書くと、古い中身で上書きされることがある
+  cl_event done;
+  d->to_cpu(int(d->bufs.size()) - 1, &done);
+  e = clWaitForEvents(1, &done);
+  clReleaseEvent(done);
+  CL(e);
   return int(d->bufs.size()) - 1;
 }
 

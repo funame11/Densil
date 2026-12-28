@@ -313,26 +313,41 @@ Engine::Engine(const densil_config& c)
   // 3. 内蔵 GPU。使えなければ CPU だけで続ける
   if (!c.use_igpu) igpu_note_ = tr("disabled in the settings", "設定で無効");
   else if (!any_ram) igpu_note_ = tr("no layers on the RAM side", "RAM 側の層がない");
-  else igpu_ = Igpu::open(size_t(std::max(D_, FF_)), igpu_note_);
-  if (igpu_) {
-    try {
+  else igpu_open_ = std::async(std::launch::async, [this] { open_igpu(); });
+  for (auto& s : recent_) s[0] = s[1] = .5f;
+  c_.layers = nullptr, c_.draft = nullptr, c_.tensors = nullptr, dc_.targets = nullptr, dc_.layers = nullptr, c_.rope_factors = nullptr;  // 呼び出し側の領域は、この後は使わない
+}
+
+// 裏で動く。共有している途中のメモリには書けないので、終えた層を shared_ で伝える。
+void Engine::open_igpu() {
+  const auto shared = [&](uint32_t n) { shared_ = n, shared_.notify_all(); };
+  try {
+    const size_t T = c_.max_batch;
+    igpu_ = Igpu::open(size_t(std::max(D_, FF_)), igpu_note_);
+    if (igpu_) {
       const auto id = [&](const HostMem& m) { return igpu_->share(m.data(), m.size()); };
       const size_t sums = (D_ / GROUP * T + 8) * 4;
       ids_ = {igpu_->share(q1_.host, D_ * T), igpu_->share(sum1_.host, sums), igpu_->share(sub1_.host, D_ / GROUP * T * 32), igpu_->share(scale1_.host, sums),
               id(g_), id(u_), id(q2_), id(sum2_), id(sub2_), id(scale2_), igpu_->share(y_.host, D_ * T * 4)};
+      for (uint32_t i = 0; i < c_.n_layer; ++i) {
+        Layer& l = layers_[i];
+        if (l.ram.size()) l.ram_id = id(l.ram);
+        shared(i + 1);
+      }
       for (Layer& l : layers_)
         if (l.ram.size()) {
-          l.ram_id = id(l.ram);
           const bool gate = igpu_->prepare(l.gate.enc), up = igpu_->prepare(l.up.enc);
           l.igpu[0] = gate && up, l.igpu[1] = igpu_->prepare(l.down.enc);
         }
-    } catch (const Error& e) {
-      igpu_note_ = e.what;
-      igpu_.reset();
     }
+  } catch (const Error& e) {
+    igpu_note_ = e.what;
+    unused_igpu_ = std::move(igpu_);  // 共有したメモリに重みを書いている途中かもしれないので、まだ手放さない
+  } catch (...) {
+    shared(c_.n_layer);
+    throw;
   }
-  for (auto& s : recent_) s[0] = s[1] = .5f;
-  c_.layers = nullptr, c_.draft = nullptr, c_.tensors = nullptr, dc_.targets = nullptr, dc_.layers = nullptr, c_.rope_factors = nullptr;  // 呼び出し側の領域は、この後は使わない
+  shared(c_.n_layer);
 }
 
 // まとめて読むには、常駐しない FFN を小分けにして、転送用の領域に置けることが要る。
@@ -393,6 +408,7 @@ Engine::~Engine() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  if (igpu_open_.valid()) igpu_open_.wait();
 }
 
 // ---- 重みの読み込み ----
@@ -541,25 +557,42 @@ void Engine::plan_tensors(const densil_config& c) {
   n_tensors_ = c.n_tensors;
 }
 
+// 層の RAM が、内蔵 GPU と共有し終えて、書けるようになるまで待つ。
+void Engine::wait_shared(uint32_t layer) {
+  if (!igpu_open_.valid()) return;
+  for (uint32_t n; (n = shared_) <= layer;) shared_.wait(n);
+}
+
+constexpr size_t SPARE = 512 << 20;  // 読み込みの間、使い回すために残す領域
+
 void* Engine::tensor_begin(const densil_tensor& t) {
-  if (ready_ || open_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
+  if (ready_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
   const auto at = tensors_.find({t.draft, t.layer, t.kind});
   const auto same = [&](const densil_tensor& p) { return p.first_row == t.first_row && p.rows == t.rows && p.cols == t.cols && p.encoding == t.encoding && p.bytes == t.bytes; };
   if (at == tensors_.end() || std::none_of(at->second.begin(), at->second.end(), same)) fail(DENSIL_INVALID, tr("tensor ", "テンソル ") + std::to_string(t.kind) + tr(" is not in the list passed at creation", " は、作るときに渡した一覧にありません"));
-  if (loaded_.contains({t.draft, t.layer, t.kind, t.first_row})) fail(DENSIL_INVALID, tr("the same tensor was passed twice", "同じテンソルを 2 度渡しています"));
+  if (!loaded_.insert({t.draft, t.layer, t.kind, t.first_row}).second) fail(DENSIL_INVALID, tr("the same tensor was passed twice", "同じテンソルを 2 度渡しています"));
+  void* dst;
+  HostMem staging;
   if (!t.draft && t.kind == TokenEmbd) {
     embed_ = HostMem(t.bytes), ram_used_ += t.bytes;
     embed_mat_ = Mat::at(embed_.data(), V_, D_, Enc(t.encoding));
-    dst_ = embed_.data();
+    dst = embed_.data();
   } else if (t.draft && (t.kind == SelectorPrev || t.kind == SelectorNext)) {
-    dst_ = (t.kind == SelectorPrev ? selector_prev_ : selector_next_).data();
+    dst = (t.kind == SelectorPrev ? selector_prev_ : selector_next_).data();
+  } else if (Mat* m = ram_matrix(t); m && m->enc == Enc(t.encoding)) {
+    wait_shared(t.layer);
+    dst = m->codes;
   } else {
-    if (staging_.size() < t.bytes) staging_ = HostMem(t.bytes);
-    dst_ = staging_.data();
-    if (Mat* m = ram_matrix(t); m && m->enc == Enc(t.encoding)) dst_ = m->codes;
+    // 入るもののうち、最も小さい領域
+    auto best = spare_.end();
+    for (auto i = spare_.begin(); i != spare_.end(); ++i)
+      if (i->size() >= t.bytes && (best == spare_.end() || i->size() < best->size())) best = i;
+    if (best == spare_.end()) staging = HostMem(std::max<size_t>(t.bytes, 1));
+    else staging = std::move(*best), spare_.erase(best);
+    dst = staging.data();
   }
-  open_ = t;
-  return dst_;
+  open_.emplace(dst, Open{t, std::move(staging)});
+  return dst;
 }
 
 // RAM 側で計算するための写しの場所。なければ空
@@ -569,13 +602,21 @@ Mat* Engine::ram_matrix(const densil_tensor& t) {
   return !l.ram.size() ? nullptr : t.kind == FfnGate ? &l.gate : t.kind == FfnUp ? &l.up : &l.down;
 }
 
-void Engine::tensor_commit() {
-  if (!open_) fail(DENSIL_INVALID, tr("no tensor is being written", "書き込み中のテンソルがありません"));
-  const densil_tensor t = *open_;
-  open_.reset();
-  loaded_.insert({t.draft, t.layer, t.kind, t.first_row});
-  const Mat src = known(t.encoding) ? Mat::at(dst_, int(t.rows), int(t.cols), Enc(t.encoding)) : Mat{};
-  const auto raw = [&](void* p) { gpu_.upload(p, dst_, t.bytes); };
+void Engine::tensor_commit(void* dst) {
+  const auto found = open_.find(dst);
+  if (found == open_.end()) fail(DENSIL_INVALID, tr("no tensor is being written", "書き込み中のテンソルがありません"));
+  const densil_tensor t = found->second.t;
+  place(t, dst);
+  // 大きさがまちまちなので、残しすぎない
+  size_t kept = 0;
+  for (const HostMem& m : spare_) kept += m.size();
+  if (HostMem& m = found->second.staging; m.size() && kept + m.size() <= SPARE) spare_.push_back(std::move(m));
+  open_.erase(found);
+}
+// 書き終えたテンソルを、担当の場所に置く。
+void Engine::place(const densil_tensor& t, void* dst) {
+  const Mat src = known(t.encoding) ? Mat::at(dst, int(t.rows), int(t.cols), Enc(t.encoding)) : Mat{};
+  const auto raw = [&](void* p) { gpu_.upload(p, dst, t.bytes); };
   // p に置いた行列の、行 base から先が t.kind。pinned なら、固定メモリに GPU 用の並びで置く
   const auto mat = [&](const Stack& s, uint8_t* p, int base, bool pinned = false) {
     const int row = base + int(t.first_row);
@@ -624,7 +665,7 @@ void Engine::tensor_commit() {
   const auto ffn = [&](bool down, int at) {
     if (l.vram) mat(down ? l.ffn.out : l.ffn.in, l.vram + (down ? l.ffn.in.bytes : 0), at);
     if (l.pinned) mat(down ? l.ffn.out : l.ffn.in, l.pinned + (down ? l.ffn.in.bytes : 0), at, true);
-    if (const Mat* m = ram_matrix(t); m && m->enc != src.enc) pool_.each(src.rows, 32, [&](int a, int b) { to_ram_layout(src, a, b, *m); });
+    if (const Mat* m = ram_matrix(t); m && m->enc != src.enc) wait_shared(t.layer), pool_.each(src.rows, 32, [&](int a, int b) { to_ram_layout(src, a, b, *m); });
   };
   switch (t.kind) {
     case AttnQ: return attn(false, 0);
@@ -655,9 +696,10 @@ void Engine::tensor_commit() {
 }
 
 void Engine::ready() {
-  if (ready_ || open_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
+  if (ready_ || !open_.empty()) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
   if (loaded_.size() != n_tensors_) fail(DENSIL_INVALID, tr("weights are missing (", "重みがそろっていません(") + std::to_string(loaded_.size()) + " / " + std::to_string(n_tensors_) + ")");
-  staging_ = HostMem();
+  spare_.clear();
+  if (igpu_open_.valid()) igpu_open_.get();
   // 起動が 0.5 秒ほど延びるので、送る重みがあるときだけ測る
   if (ring_bytes_ || gpu_.pinned_used()) pcie_peak_ = gpu_.measure_pcie(gu_, size_t(2 * FF_) * c_.max_batch * 4);
   start_stream();
@@ -1823,7 +1865,8 @@ densil_info Engine::info() const {
   densil_info i{};
   const auto put = [](auto& dst, const std::string& s) { s.copy(dst, sizeof dst - 1); };
   put(i.gpu, gpu_.device().name);
-  if (igpu_) put(i.igpu, igpu_->name());
+  if (igpu_open_.valid()) {}  // まだ準備の途中
+  else if (igpu_) put(i.igpu, igpu_->name());
   else put(i.note, igpu_note_);
   i.vram_used = vram_used_, i.vram_budget = c_.vram_budget;
   i.pinned_used = gpu_.pinned_used(), i.shared_used = ram_used_;

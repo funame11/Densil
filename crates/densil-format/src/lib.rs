@@ -1,5 +1,6 @@
 //! GGUF / SafeTensors / .dnst の読み書きと量子化。
 
+mod ahead;
 pub mod convert;
 pub mod dnst;
 pub mod gguf;

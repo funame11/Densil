@@ -489,6 +489,16 @@ impl Prepared {
         all.chain(small).map(|t| t.blob.len).sum()
     }
 
+    /// 重みを、OS のキャッシュを通さずに読むか。読み込んだ後の RAM に十分な余りがなければ、ファイルは
+    /// キャッシュに残らず、次に起動するときも読み直しになるので、1 度で速く読む。
+    fn direct(&self) -> bool {
+        let left = self
+            .machine
+            .ram_available
+            .saturating_sub(self.plan.ram.total());
+        left < 2 * self.total_bytes()
+    }
+
     /// 小型モデルを、すべて VRAM に読み込む。
     fn start_small(&self, progress: &mut dyn FnMut(u64)) -> Result<Option<Small>> {
         let Some((file, (s, vram))) = self.small.as_ref().zip(self.forecast.small) else {
@@ -519,22 +529,12 @@ impl Prepared {
             states: s.sequences,
             saved_states: 0,
         };
-        let engine = Native::load(file, &native, progress)?;
+        let engine = Native::load(file, &native, self.direct(), progress)?;
         Ok(Some(Small::new(Box::new(engine))))
     }
 
     /// 重みを読み込み、計算できる状態にする。`progress` には読み込んだバイト数を渡す。
     pub fn start(self, config: Config, progress: &mut dyn FnMut(u64)) -> Result<Runtime> {
-        let spec = self.file.tokenizer()?;
-        let tokenizer = Tokenizer::new(&spec)?;
-        let chat = match &spec.chat_template {
-            Some(t) => Some(ChatTemplate::new(
-                t,
-                tokenizer.bos_text(),
-                tokenizer.eos_text(),
-            )?),
-            None => None,
-        };
         let (s, p) = (self.shape, &self.plan);
         let native = NativeConfig {
             gpu: self
@@ -560,8 +560,18 @@ impl Prepared {
             states: s.sequences,
             saved_states: p.saved_states,
         };
-        let small = self.start_small(progress)?;
-        let engine = Native::load(&self.file, &native, progress)?;
+        // 語彙の準備にも時間がかかるので、重みを読む間に進める
+        let (text, engines) = std::thread::scope(|s| {
+            let text = s.spawn(|| words(&self.file));
+            let small = self.start_small(progress);
+            let engines = small.and_then(|small| {
+                let engine = Native::load(&self.file, &native, self.direct(), progress)?;
+                Ok((small, engine))
+            });
+            (text.join(), engines)
+        });
+        let (tokenizer, chat) = text.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        let (small, engine) = engines?;
         let config = Config {
             max_active: s.sequences as usize,
             ..config
@@ -595,6 +605,16 @@ impl Prepared {
             prepared: self,
         })
     }
+}
+
+/// 語彙と、会話の書式。
+fn words(file: &Dnst) -> Result<(Tokenizer, Option<ChatTemplate>)> {
+    let spec = file.tokenizer()?;
+    let tokenizer = Tokenizer::new(&spec)?;
+    let chat = spec.chat_template.as_ref();
+    let chat = chat.map(|t| ChatTemplate::new(t, tokenizer.bos_text(), tokenizer.eos_text()));
+    let chat = chat.transpose()?;
+    Ok((tokenizer, chat))
 }
 
 fn not_a_pair(why: &str) -> Error {

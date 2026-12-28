@@ -27,7 +27,17 @@ struct Weights {
     void* dst;
     if (const auto s = densil_tensor_begin(e, &list[i], &dst)) return s;
     std::memcpy(dst, data[i].data(), data[i].size());
-    return densil_tensor_commit(e);
+    return densil_tensor_commit(e, dst);
+  }
+  // すべてを同時に書いてから、逆の順に確定する
+  densil_status load_together(densil_engine* e) const {
+    std::vector<void*> dst(list.size());
+    for (size_t i = 0; i < list.size(); ++i)
+      if (const auto s = densil_tensor_begin(e, &list[i], &dst[i])) return s;
+    for (size_t i = 0; i < list.size(); ++i) std::memcpy(dst[i], data[i].data(), data[i].size());
+    for (size_t i = list.size(); i--;)
+      if (const auto s = densil_tensor_commit(e, dst[i])) return s;
+    return densil_engine_ready(e);
   }
   densil_status load(densil_engine* e) const {
     for (size_t i = 0; i < list.size(); ++i)

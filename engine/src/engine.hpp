@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -61,7 +62,7 @@ class Engine {
   ~Engine();
 
   void* tensor_begin(const densil_tensor& t);
-  void tensor_commit();
+  void tensor_commit(void* dst);
   void ready();
 
   uint64_t submit(const densil_step& s);
@@ -230,9 +231,13 @@ class Engine {
   std::map<Id, std::vector<densil_tensor>> tensors_;  // これから渡されるもの。行の順
   std::set<std::array<uint32_t, 4>> loaded_;          // {draft, layer, kind, first_row}
   size_t n_tensors_ = 0;
-  std::optional<densil_tensor> open_;
-  HostMem staging_;
-  void* dst_ = nullptr;
+  // 書き込み中のテンソル。仮に置く領域は使い回す
+  struct Open {
+    densil_tensor t;
+    HostMem staging;
+  };
+  std::map<void*, Open> open_;
+  std::vector<HostMem> spare_;
   bool ready_ = false;
 
   // --- VRAM ---
@@ -298,6 +303,12 @@ class Engine {
   // --- 内蔵 GPU ---
   std::unique_ptr<Igpu> igpu_;
   std::string igpu_note_;
+  std::future<void> igpu_open_;  // 準備は、重みの読み込みと並行に進める。ready が待つ
+  std::unique_ptr<Igpu> unused_igpu_;  // 準備に失敗したもの
+  std::atomic<uint32_t> shared_{0};    // 内蔵 GPU と共有し終えた層の数
+  void open_igpu();
+  void wait_shared(uint32_t layer);
+  void place(const densil_tensor& t, void* dst);
   struct Ids {
     int q1, sum1, sub1, scale1, g, u, q2, sum2, sub2, scale2, y;
   } ids_{};

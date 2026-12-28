@@ -1,6 +1,6 @@
 <sub><a href="../ABI.md">English</a> · <b>日本語</b></sub>
 
-# C ABI v10
+# C ABI v11
 
 Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/densil_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -15,7 +15,7 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 |---|---|---|
 | `densil_engine` | 呼び出し側が `create` で得て、`destroy` で 1 度だけ解放する | — |
 | 関数に渡すポインタ(`submit`、`commit` などの入力) | 呼び出し側 | 呼び出しの間だけ。エンジンは戻る前に写し取る |
-| `tensor_begin` が返す領域 | エンジン | 次の `tensor_commit` まで。呼び出し側は `bytes` バイトを書く |
+| `tensor_begin` が返す領域 | エンジン | その領域を `tensor_commit` に渡すまで。呼び出し側は `bytes` バイトを書く |
 | `wait`、`info`、`stats`、`timeline` の書き込み先 | 呼び出し側 | 呼び出しの間だけ |
 | `last_error` の文字列 | エンジン | 同じスレッドで次に失敗するまで |
 
@@ -66,7 +66,7 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 ## 呼び出し順
 
 1. `create`
-2. テンソルごとに `tensor_begin` → 書き込み → `tensor_commit`。順序は自由で、すべて 1 度ずつ渡す
+2. テンソルごとに `tensor_begin` → 書き込み → 同じ領域を渡して `tensor_commit`。順序は自由で、すべて 1 度ずつ渡す。いくつ同時に開いてもよく、書くのはどのスレッドでもよいが、2 つの関数は 1 つのスレッドから呼ぶ。内蔵 GPU の準備はその裏で進むので、`info` には `ready` の後に載る
 3. `ready`
 4. ステップごとに `submit` →(`n_masks` が 1 以上なら `mask`)→ `wait` →(KV に残すなら `commit`)。長い入力は、代わりに `read_submit` →(`mask`)→ `wait` で読める
 5. ステップの間に、必要なら `draft_run`、`kv_copy`、`set_places`

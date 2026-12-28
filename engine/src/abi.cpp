@@ -47,8 +47,8 @@ void densil_engine_destroy(densil_engine* e) { delete reinterpret_cast<Engine*>(
 densil_status densil_tensor_begin(densil_engine* e, const densil_tensor* t, void** dst) {
   return guard([&] { need(dst) = ref(e).tensor_begin(need(t)); });
 }
-densil_status densil_tensor_commit(densil_engine* e) {
-  return guard([&] { ref(e).tensor_commit(); });
+densil_status densil_tensor_commit(densil_engine* e, void* dst) {
+  return guard([&] { ref(e).tensor_commit(dst); });
 }
 densil_status densil_engine_ready(densil_engine* e) {
   return guard([&] { ref(e).ready(); });

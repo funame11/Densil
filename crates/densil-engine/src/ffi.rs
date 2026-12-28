@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -377,7 +377,7 @@ api! {
     create = b"densil_engine_create\0": fn(*const Config, *mut E) -> Status;
     destroy = b"densil_engine_destroy\0": fn(E);
     tensor_begin = b"densil_tensor_begin\0": fn(E, *const Tensor, *mut *mut c_void) -> Status;
-    tensor_commit = b"densil_tensor_commit\0": fn(E) -> Status;
+    tensor_commit = b"densil_tensor_commit\0": fn(E, *mut c_void) -> Status;
     ready = b"densil_engine_ready\0": fn(E) -> Status;
     submit = b"densil_step_submit\0": fn(E, *const Step, *mut u64) -> Status;
     submit_read = b"densil_read_submit\0": fn(E, *const Read, *mut u64) -> Status;
