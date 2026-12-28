@@ -187,8 +187,8 @@ TEST(Formats, GpuMatchesTheReference) {
       g.upload_matrix(Mat::at(flat.data(), rows, cols, open), o, 0, pool);
     }
     o.rows = rows, o.factor = m.factor;
-    for (int T = 1; T <= 64; T += T < 18 ? 1 : 23) {
-      const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8), tmp = g.share<float>(1);
+    for (int T = 1; T <= 200; T += T < 18 ? 1 : T < 64 ? 23 : 67) {
+      const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8);
       const auto q = g.share<int8_t>(size_t(cols) * T);
       const auto sub = g.share<int>(size_t(groups) * T * 8);
       std::vector<ref::Vec> want;
@@ -198,7 +198,8 @@ TEST(Formats, GpuMatchesTheReference) {
         want.push_back(m.mul(x));
       }
       const Act a{q.dev, sum.dev, scale.dev, sub.dev};
-      g.vec({.h = h.dev, .n = cols, .T = T}, a, tmp.dev);
+      g.vec({.h = h.dev, .n = cols, .T = T}, a);
+      g.tensor_from = 1 << 30;
       g.matmul(view, a, T, out.dev);
       g.sync();
       int wrong = 0;
@@ -209,8 +210,10 @@ TEST(Formats, GpuMatchesTheReference) {
       // トークン first から先だけを、別の幅の出力に書く
       const int first = T / 3, count = T - first, stride = count + 2;
       const auto part = g.share<float>(size_t(rows) * stride);
-      for (const Mat& w : {view, o}) {
-        if (w.codes == o.codes && open == enc) continue;
+      for (const int k : {0, 1, 2, 3}) {
+        const Mat& w = k % 2 ? o : view;
+        g.tensor_from = k < 2 ? 1 << 30 : 1;
+        if (k % 2 && open == enc) continue;
         std::fill_n(part.host, size_t(rows) * stride, -7.f);
         g.matmul(w, a, {first, count, T, stride}, part.dev);
         g.sync();
@@ -227,7 +230,7 @@ TEST(Formats, GpuMatchesTheReference) {
 // NVIDIA GPU の速さを形式ごとに測る。通常のテストでは動かさない。
 TEST(Formats, DISABLED_GpuThroughput) {
   // どの形式でも、GPU の L2(32 MB)に収まらない大きさにする
-  constexpr int rows = 69632, cols = 5120, groups = cols / GROUP;
+  constexpr int rows = 34816, cols = 5120, groups = cols / GROUP;
   std::mt19937 rng(1);
   Pool pool(physical_cores());
   Gpu g;
@@ -240,9 +243,11 @@ TEST(Formats, DISABLED_GpuThroughput) {
     uint8_t* const mem = g.alloc(Mat::bytes(rows, cols, enc));
     const Mat d = Mat::at(mem, rows, cols, enc);
     for (int r = 0; r < rows; r += 512) g.upload_matrix(Mat::at(part.raw().codes, 512, cols, enc), d, r, pool);
-    double rate[4];
+    double rate[11];
     int at = 0;
-    for (const int T : {1, 4, 8, 16}) {
+    for (const int code : {1, 4, 8, 16, 32, 64, 256, -16, -32, -64, -256}) {  // 負なら Tensor Core
+      const int T = std::abs(code);
+      g.tensor_from = code < 0 ? 1 : 1 << 30;
       uint8_t* const buf = g.alloc(size_t(cols) * T + size_t(groups) * T * 40 + size_t(rows) * T * 4 + 1024);
       std::vector<uint8_t> x(size_t(cols) * T + size_t(groups) * T * 40, 7);
       g.upload(buf, x.data(), x.size());
@@ -252,20 +257,22 @@ TEST(Formats, DISABLED_GpuThroughput) {
       std::vector<double> v;
       const auto run = [&] {
         const auto t = Clock::now();
-        for (int k = 0; k < 5; ++k) g.matmul(d, a, T, out);
+        const int times = T > 16 ? 1 : 5;
+        for (int k = 0; k < times; ++k) g.matmul(d, a, T, out);
         g.sync();
-        v.push_back(5. * rows * cols / double(ns(t, Clock::now())));
+        v.push_back(double(times) * rows * cols * (T > 16 ? T : 1) / double(ns(t, Clock::now())));
       };
       // 最初だけ、クロックが上がるまで慣らす
       for (const auto t = Clock::now(); !base && T == 1 && Clock::now() - t < std::chrono::seconds(2);) run();
       v.clear();
-      for (int i = 0; i < 12; ++i) run();
+      for (int i = 0; i < (T > 16 ? 3 : 12); ++i) run();
       std::sort(v.begin(), v.end());
       rate[at++] = v[v.size() / 2];
       g.free(buf);
     }
     if (enc == Enc::Q4K) base = rate[2];
     std::printf("  %-8s   %6zu     %6.1f %6.1f %6.1f %6.1f          %5.2f\n", name, Mat::parts(enc).all(), rate[0], rate[1], rate[2], rate[3], base / rate[2]);
+    std::printf("      T=32、64、256: %.0f %.0f %.0f   Tensor Core T=16、32、64、256: %.0f %.0f %.0f %.0f\n", rate[4], rate[5], rate[6], rate[7], rate[8], rate[9], rate[10]);
     g.free(mem);
   }
 }

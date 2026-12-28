@@ -8,6 +8,7 @@ These rules keep the output bit-for-bit identical no matter which device compute
 
 - Unless stated otherwise, arithmetic is IEEE 754 single precision, rounding to nearest even. Denormals are not flushed to zero.
 - Fused multiply-add is used only where the formulas below say `fma`. Automatic contraction by the compiler is disabled (`--fmad=false` in CUDA, `FP_CONTRACT OFF` in OpenCL).
+- Integer sums are exact, so they may be added in any order. The GPU uses Tensor Cores for them when many tokens are computed together. Floating-point operations keep the order below.
 - Each token is computed independently; other tokens computed at the same time do not affect it.
 
 ## Identical on every device

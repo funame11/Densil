@@ -116,6 +116,9 @@ class Gpu {
   // --- 計算。T はまとめて計算するトークン数。float の配列は [要素][T] ---
   void copy_words(const void* src, void* dst, size_t words);
   void matmul(const Mat& m, const Act& x, const Span& t, float* out);
+  // n 行の行列積を step 行ずつに分けたときの手間。ブロックは、GPU が同時に動かす数ずつ順に進む。端数が少ないほど速い
+  int matmul_cost(int n, int step, int count) const;
+  int tensor_from = 17;  // このトークン数から Tensor Core を使う。結果は変わらない
   void matmul(const Mat& m, const Act& x, int T, float* out) { matmul(m, x, {0, T, T, T}, out); }
   struct Vec {
     const float* add = nullptr;   // 正規化して h に足すもの
@@ -128,8 +131,9 @@ class Gpu {
     int n = 0, T = 0;
     const uint32_t* map = nullptr;  // INT8 にするトークン。なければ全部
     int outputs = 0;
+    int stride = 0;  // 結果の行の長さ(トークン数)。0 なら、INT8 にする数
   };
-  void vec(const Vec& v, const Act& out, float* tmp);
+  void vec(const Vec& v, const Act& out);
   // gate の活性化関数と up の積。gelu なら GELU、でなければ SiLU
   void activate(const float* gate_up, float* p, int ff, int T, bool gelu);
   // in は Q、K、V を縦につないだもの(heads = 0 なら K、V だけ)。K と V は scratch に書く。
@@ -145,6 +149,7 @@ class Gpu {
     int rope_dims = HEAD_DIM;
     int first = 0;  // K と V を書く、scratch の最初の番号
     const float* bias = nullptr;   // Q、K、V に足す値を続けたもの
+    int stride = 0;  // 入力とゲートの行の長さ(トークン数)。0 なら T
     const float* squares = nullptr;  // [Q と K][T]。全ヘッドの二乗平均。あれば、q_norm と k_norm は全ヘッドの幅を持つ
     const float* temp = nullptr;   // [T]。Q に掛ける値
     float scale = 0;               // 内積に掛ける値。0 なら 1 / √dim
@@ -153,9 +158,9 @@ class Gpu {
   };
   void qkv(const Attn& a, const float* in, int T, float* q);
   // Attn::squares を求める。in の先頭の q 行と、続く k 行について
-  void squares(const float* in, const float* bias, int q, int k, int T, float* out);
+  void squares(const float* in, const float* bias, int q, int k, int T, int stride, float* out);
   // gate がなければ、結果をそのまま書く
-  void attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out);
+  void attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out, bool chain = false);
   void reserve_kv(KvPool& p);
   // 層 [first, first + layers) の scratch の src[i] 番目を、token[i] が指す位置へ書く
   void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n, int first, int layers);
@@ -166,12 +171,13 @@ class Gpu {
   struct Linear {
     const float *conv, *decay, *bias, *norm;  // [チャンネル][kernel]、[heads]、[heads]、[128]
     float eps;
+    int stride = 0, ctl_stride = 0;  // in と ctl の行の長さ(トークン数)。0 なら T
   };
   void reserve_states(StatePool& p, int slots);
   // in は Q、K、V、ゲートを縦につないだもの、ctl は β と α。out は [heads * 128][T]。系列は [0, seqs)
-  void linear(const StatePool& p, int layer, const Linear& w, const Refs& r, int seqs, const float* in, const float* ctl, int T, float* out);
+  void linear(const StatePool& p, int layer, const Linear& w, const Refs& r, int seqs, const float* in, const float* ctl, int T, float* out, bool keep = false);
   // 層 [first, first + layers) の scratch の src[0]、src[1]、… を順に、枠へ反映する
-  void linear_commit(const StatePool& p, int slot, const uint32_t* src, int n, int first, int layers);
+  void linear_commit(const StatePool& p, int slot, const uint32_t* src, int n, int first, int layers, bool matrix = true);
   void linear_commit(const StatePool& p, int slot, const uint32_t* src, int n) { linear_commit(p, slot, src, n, 0, p.layers); }
   // 投入した順に行う写しと消去。RAM は普通のメモリでよい
   void copy(void* dst, const void* src, size_t n);
@@ -233,7 +239,9 @@ class Gpu {
   // pool があれば、src はファイルか RAM の並びで、GPU 用の並びへ変えながら送る。なければ、src は固定メモリにある GPU 用の並び
   void feed(const Mat& src, int from, int rows, const Mat& dst, int at, Pool* pool);
   void feed(void* dst, const void* pinned, size_t n);
-  void feed_ready();  // この後の計算を、ここまでに送った重みが届くまで待たせる
+  int feed_mark();
+  void feed_wait(int mark);
+  void feed_ready() { feed_wait(feed_mark()); }  // この後の計算を、ここまでに送った重みが届くまで待たせる
 
   // --- 計算を止めずに、VRAM の値を普通のメモリに残す ---
   void save(void* to, const void* from, size_t n);  // n は、いつも同じ大きさ以下にする

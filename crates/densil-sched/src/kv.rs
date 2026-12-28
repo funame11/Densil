@@ -135,8 +135,10 @@ impl Kv {
 
     /// 長さ `n` まで進める系列が、最も多いときに使うブロックの数(グローバル、ローカル)。
     pub fn need(&self, n: usize) -> (u32, u32) {
-        let g = n.div_ceil(BLOCK) as u32;
-        (g, g.min(self.limits.window.div_ceil(KV_BLOCK) + 2))
+        let (g, l) = (n.div_ceil(BLOCK) as u32, &self.limits);
+        // 1 度に進める分のブロックと、端数の 1 つも要る
+        let once = l.max_read.max(l.max_batch).div_ceil(KV_BLOCK);
+        (g, g.min(l.window.div_ceil(KV_BLOCK) + once + 1))
     }
 
     /// ブロックの総数(グローバル、ローカル)。

@@ -172,14 +172,14 @@ TEST(Blocks, MatmulMatchesTheReference) {
     g.upload_matrix(m.raw(), d, 0, pool);
     for (const int T : {1, 2, 3, 5, 8, 16, 21, 64}) {
       std::normal_distribution<float> n;
-      const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(cols / GROUP) * T), scale = g.share<float>(size_t(cols / GROUP) * T), tmp = g.share<float>(1);
+      const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(cols / GROUP) * T), scale = g.share<float>(size_t(cols / GROUP) * T);
       const auto q = g.share<int8_t>(size_t(cols) * T);
       const auto sub = g.share<int>(size_t(cols / GROUP) * T * 8);
       std::vector<ref::Vec> x(T, ref::Vec(cols));
       for (int t = 0; t < T; ++t)
         for (int i = 0; i < cols; ++i) h.host[size_t(i) * T + t] = x[t][i] = t % 5 == 3 && i < GROUP ? 0 : n(rng) * std::pow(10.f, float(t % 7 - 3));
       const Act a{q.dev, sum.dev, scale.dev, sub.dev};
-      g.vec({.h = h.dev, .n = cols, .T = T}, a, tmp.dev);
+      g.vec({.h = h.dev, .n = cols, .T = T}, a);
       g.matmul(d, a, T, out.dev);
       g.sync();
       for (int t = 0; t < T; ++t) {
@@ -212,7 +212,7 @@ TEST(Blocks, EveryDeviceMatchesTheReference) {
   g.upload_matrix(Mat::at(m.raw().codes, 64, cols, enc), d, 0, pool);
   for (int T = 1; T <= 64; T += T < 18 ? 1 : 23) {
     std::normal_distribution<float> n;
-    const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8), tmp = g.share<float>(1);
+    const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8);
     const auto q = g.share<int8_t>(size_t(cols) * T);
     const auto sub = g.share<int>(size_t(groups) * T * 8);
     std::vector<ref::Vec> x(T, ref::Vec(cols)), want;
@@ -221,7 +221,7 @@ TEST(Blocks, EveryDeviceMatchesTheReference) {
       want.push_back(m.mul(x[t]));
     }
     const Act a{q.dev, sum.dev, scale.dev, sub.dev};
-    g.vec({.h = h.dev, .n = cols, .T = T}, a, tmp.dev);
+    g.vec({.h = h.dev, .n = cols, .T = T}, a);
     g.matmul(d, a, T, out.dev);
     g.sync();
     const auto check = [&](const char* who) {

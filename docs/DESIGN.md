@@ -266,9 +266,13 @@ Requests always share the same step, and so one read of the weights. Each gets f
 
 Long inputs are also cut into pieces that share steps. The cost model chooses their length so that other requests are not kept waiting too long.
 
-**When no request is generating, input is read up to 256 tokens at a time.** A step holds at most 64 tokens and reads all the weights in RAM again each time, so RAM bandwidth limits long inputs. Reading at once works differently:
+**When no request is generating, input is read up to 512 tokens at a time.** A step holds at most 64 tokens and reads all the weights in RAM again each time, so RAM bandwidth limits long inputs. Reading at once works differently:
 
-- FFN layers that are not in VRAM all go to the GPU instead of being computed on the CPU and the integrated GPU. Sending the weights once takes the same time however many tokens there are, so more tokens mean less transfer for each. At 256 tokens, the GPU computation takes longer than the transfer.
+- FFN layers that are not in VRAM all go to the GPU instead of being computed on the CPU and the integrated GPU. Sending the weights once takes the same time however many tokens there are, so more tokens mean less transfer for each. At 512 tokens, the GPU computation takes longer than the transfer, so the GPU side is shortened too:
+  - With 17 or more tokens, matrix products use Tensor Cores (RTX 30 series and newer). They only do the integer part, so the result does not change. With fewer tokens, decoding the weights costs more than it saves.
+  - Weights and KV entries are read once for many tokens: 64 in matrix products, up to 2 in attention.
+  - The FFN is split into sizes that fill the number of blocks the GPU runs at once.
+  - The first FFN weights are sent before the input is prepared, so the GPU does not wait for them.
 - Attention runs on 64 tokens or fewer at a time and writes to the KV cache and the linear attention states as it goes. Only input that is already fixed is read, so nothing needs to be rolled back. Stopping midway corrupts them, so the request goes back to the front of the queue and is read again.
 - The result matches computing in steps, bit for bit. Where steps are expected to be faster, as for short inputs, they are used instead. The estimate is corrected by measurement, as for steps.
 

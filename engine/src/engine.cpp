@@ -183,7 +183,6 @@ Engine::Engine(const densil_config& c)
   if (states_.layers) {
     states_.extra = mtp() ? D_ : 0;
     gpu_.reserve_states(states_, int(c.states));
-    gpu_.reserve(&ctl_, 2 * c.linear_heads * T * 4);
     saved_.resize(c.saved_states);
   }
   if (mtp()) {
@@ -214,6 +213,22 @@ Engine::Engine(const densil_config& c)
   gpu_.reserve(&head_at_, head_.bytes);
   gpu_.reserve(&out_norm_, size_t(D_) * 4);
   if (can_read(c)) read_ = int(std::min(c.max_read, c.context));
+  for (uint32_t i = 0; i < c.n_layer; ++i) {
+    const double theta = c.layers[i].rope_theta;
+    if (theta <= 0) continue;
+    const Turn turn{theta, !has(DENSIL_MODEL_GLOBAL_SCALING) || !layers_[i].window, int(c.rope_dims ? c.rope_dims : uint32_t(layers_[i].hd))};
+    const auto at = std::find(turns_.begin(), turns_.end(), turn);
+    layers_[i].rope = int(at - turns_.begin());
+    if (at != turns_.end()) continue;
+    turns_.push_back(turn);
+  }
+  // RoPE の表は、全層が読むので GPU に写す
+  const size_t longest = std::max(T, size_t(read_));
+  rope_at_.resize(turns_.size());
+  for (size_t i = 0; i < turns_.size(); ++i) gpu_.reserve(&rope_at_[i], longest * turns_[i].dims * 4);
+  if (c.temp_beta > 0) gpu_.reserve(&temp_at_, longest * 4);
+  if (drafts && !assistant()) gpu_.reserve(&commit_rope_at_, T * size_t(std::max(HEAD_DIM, rope_dims_)) * 4);
+  if (states_.layers) gpu_.reserve(&ctl_, 2 * c.linear_heads * std::max(T, size_t(read_)) * 4);
   const bool sub = std::any_of(c.tensors, c.tensors + c.n_tensors, [](const densil_tensor& t) { return known(t.encoding) && uses_sub(Enc(t.encoding)); });
   const size_t wide_attn = size_t(std::max(wide_q, LV_));
   gpu_.reserve(&work_, carve(T, O, widest, wide_attn, sub));
@@ -289,16 +304,7 @@ Engine::Engine(const densil_config& c)
   draws_ = gpu_.share<Draw>(O);
   mask_ = gpu_.share<uint32_t>(size_t(ceil_div(V_, 32)) * O);
   out_ = gpu_.share<densil_output>(O);
-  for (uint32_t i = 0; i < c.n_layer; ++i) {
-    const double theta = c.layers[i].rope_theta;
-    if (theta <= 0) continue;
-    const Turn turn{theta, !has(DENSIL_MODEL_GLOBAL_SCALING) || !layers_[i].window, int(c.rope_dims ? c.rope_dims : uint32_t(layers_[i].hd))};
-    const auto at = std::find(turns_.begin(), turns_.end(), turn);
-    layers_[i].rope = int(at - turns_.begin());
-    if (at != turns_.end()) continue;
-    turns_.push_back(turn);
-    rope_.push_back(gpu_.share<float>(most * turn.dims));
-  }
+  for (const Turn& turn : turns_) rope_.push_back(gpu_.share<float>(most * turn.dims));
   if (any_ram) {
     g_ = HostMem(FF_ * T * 4), u_ = HostMem(FF_ * T * 4), act_ = HostMem(FF_ * T * 4);
     q2_ = HostMem(FF_ * T), sum2_ = HostMem((FF_ / GROUP * T + 8) * 4), scale2_ = HostMem((FF_ / GROUP * T + 8) * 4), sub2_ = HostMem(FF_ / GROUP * T * 32);
@@ -365,9 +371,8 @@ size_t Engine::carve(size_t T, size_t O, size_t widest, size_t attn, bool sub) {
   const size_t all = at, W = size_t(read_);
   if (!W) return all;
   at = 0;
-  act(wide_.in, size_t(D_), W), act(wide_.mid, std::max<size_t>(FF_, (attn * T / W + GROUP) / GROUP * GROUP), W);
+  act(wide_.in, size_t(D_), W), act(wide_.mid, std::max<size_t>(FF_, attn), W);
   take(wide_.f, D_ * W);
-  if (has(DENSIL_MODEL_POST_NORM)) take(wide_.tmp, D_ * W);
   // 最後の隠れ状態は、ドラフターと出力ヘッドの計算でも読む。その間に使う値とは重ねない
   at = std::max(at, small);
   take(wide_.h, D_ * W);
@@ -1001,36 +1006,51 @@ void Engine::loop() {
 
 void Engine::embed(const Job& j) {
   const int T = int(j.tokens.size());
-  pool_.each(T, 1, [&](int t, int) {
-    cpu_embed(embed_mat_, int(j.tokens[t]), has(DENSIL_MODEL_EMBED_NORM) ? &c_.norm_eps : nullptr, h0_.host + t, T);
-    if (c_.embed_scale != 1)
-      for (int i = 0; i < D_; ++i) h0_.host[size_t(i) * T + t] *= c_.embed_scale;
-    if (temp_.host) temp_.host[t] = float(1 + c_.temp_beta * std::log1p(std::floor(double(j.positions[t]) / c_.temp_origin)));
-    for (size_t i = 0; i < turns_.size(); ++i) {
-      const auto [theta, scaled, dims] = turns_[i];
-      fill_rope(rope_[i].host, t, j.positions[t], theta, dims, scaled && !rope_factors_.empty() ? rope_factors_.data() : nullptr, scaled ? c_.rope_scale : 1);
+  // 結果は [要素][トークン] に並ぶ。トークンが多いときは、1 つずつ書くと飛び飛びになるので、16 トークン(64 バイト)ずつ並べ替えて書く
+  const int each = T > MAX_BATCH ? 16 : 1;
+  pool_.each(T, each, [&](int a, int b) {
+    thread_local std::vector<float> x;
+    x.resize(size_t(D_) * each);
+    for (int t = a; t < b; ++t) {
+      cpu_embed(embed_mat_, int(j.tokens[t]), has(DENSIL_MODEL_EMBED_NORM) ? &c_.norm_eps : nullptr, x.data() + size_t(t - a) * D_, 1);
+      if (temp_.host) temp_.host[t] = float(1 + c_.temp_beta * std::log1p(std::floor(double(j.positions[t]) / c_.temp_origin)));
+      for (size_t i = 0; i < turns_.size(); ++i) {
+        const auto [theta, scaled, dims] = turns_[i];
+        fill_rope(rope_[i].host, t, j.positions[t], theta, dims, scaled && !rope_factors_.empty() ? rope_factors_.data() : nullptr, scaled ? c_.rope_scale : 1);
+      }
     }
+    for (int i = 0; i < D_; ++i)
+      for (int t = a; t < b; ++t) h0_.host[size_t(i) * T + t] = x[size_t(t - a) * D_ + i] * c_.embed_scale;
   });
 }
 
-void Engine::attention(const Layer& l, uint8_t* p, const Refs& refs, int seqs, const Act& x, const Span& t, const Act& y, float* out) {
+// embed が求めた、位置ごとの表を GPU に写す
+void Engine::send_turns(int T) {
+  for (size_t i = 0; i < turns_.size(); ++i) gpu_.copy_words(rope_[i].dev, rope_at_[i], size_t(T) * turns_[i].dims);
+  if (temp_at_) gpu_.copy_words(temp_.dev, temp_at_, size_t(T));
+}
+void Engine::attention(const Layer& l, uint8_t* p, const Refs& refs, int seqs, int T) {
+  matmul(l.attn.in, p, T, qkvg_);
+  if (l.linear) matmul(l.ctl, l.ctl_at, T, ctl_);
+  mix(l, refs, seqs, {0, T, T, T}, qkvg_, ctl_, x_, false);
+  matmul(l.attn.out, p + l.attn.in.bytes, T, f_);
+}
+// 射影の間の計算。t.count トークンの QKV とゲートは in に、行の長さ t.stride で並ぶ。結果は INT8 にして、行の長さ t.out の y に置く。
+// ctl の行の長さも t.out。chain なら、トークンは 1 列に並んでいて、線形 Attention の状態はその場で進める
+void Engine::mix(const Layer& l, const Refs& refs, int seqs, const Span& t, const float* in, const float* ctl, const Act& y, bool chain) {
   const int T = t.count, heads = int(c_.n_head);
-  const Span in{t.first, T, t.stride, T};
-  matmul(l.attn.in, p, x, in, qkvg_, 0, l.attn.in.rows);
   if (l.linear) {
-    matmul(l.ctl, l.ctl_at, x, in, ctl_, 0, l.ctl.rows);
-    gpu_.linear(states_, l.kv, {l.conv, l.decay, l.bias, l.norm, c_.norm_eps}, refs, seqs, qkvg_, ctl_, T, att_);
+    gpu_.linear(states_, l.kv, {l.conv, l.decay, l.bias, l.norm, c_.norm_eps, t.stride, t.out}, refs, seqs, in, ctl, T, att_, chain);
   } else {
     const int dims = l.rope < 0 ? 0 : turns_[size_t(l.rope)].dims;
-    Gpu::Attn at{l.window ? &local_ : &global_, l.kv, l.window, heads, c_.norm_eps, l.q_norm, l.k_norm, l.rope < 0 ? nullptr : rope_[size_t(l.rope)].dev + size_t(t.first) * dims, has(DENSIL_MODEL_HALF_ROPE), dims};
-    at.bias = l.qkv_bias, at.temp = temp_.dev ? temp_.dev + t.first : nullptr, at.scale = c_.attn_scale, at.v_norm = has(DENSIL_MODEL_V_NORM);
+    Gpu::Attn at{l.window ? &local_ : &global_, l.kv, l.window, heads, c_.norm_eps, l.q_norm, l.k_norm, l.rope < 0 ? nullptr : rope_at_[size_t(l.rope)] + size_t(t.first) * dims, has(DENSIL_MODEL_HALF_ROPE), dims};
+    at.bias = l.qkv_bias, at.temp = temp_at_ ? temp_at_ + t.first : nullptr, at.scale = c_.attn_scale, at.v_norm = has(DENSIL_MODEL_V_NORM), at.stride = t.stride;
     // p_ は、FFN の計算まで使わない
-    if (has(DENSIL_MODEL_WIDE_QK_NORM)) gpu_.squares(qkvg_, l.qkv_bias, l.qd, l.kd, T, p_), at.squares = p_;
-    gpu_.qkv(at, qkvg_, T, q_);
-    gpu_.attend(at, refs, q_, has(DENSIL_MODEL_ATTN_GATE) ? qkvg_ + size_t(l.qd + 2 * l.kd) * T : nullptr, T, att_);
+    if (has(DENSIL_MODEL_WIDE_QK_NORM)) gpu_.squares(in, l.qkv_bias, l.qd, l.kd, T, t.stride, p_), at.squares = p_;
+    gpu_.qkv(at, in, T, q_);
+    gpu_.attend(at, refs, q_, has(DENSIL_MODEL_ATTN_GATE) ? in + size_t(l.qd + 2 * l.kd) * t.stride : nullptr, T, att_, chain);
   }
-  gpu_.vec({.h = att_, .n = l.linear ? LV_ : l.qd, .T = T}, y, nullptr);
-  matmul(l.attn.out, p + l.attn.in.bytes, y, {0, T, T, t.out}, out, 0, l.attn.out.rows);
+  gpu_.vec({.h = att_, .n = l.linear ? LV_ : l.qd, .T = T, .stride = t.out}, y);
 }
 
 void Engine::step(const Job& j) {
@@ -1047,6 +1067,7 @@ void Engine::step(const Job& j) {
   const Refs refs = send(step_refs_, uint32_t(seqs));
   gpu_.copy_words(h0_.dev, h_, size_t(D_) * T);
   if (mtp()) gpu_.copy_words(h_, emb_, size_t(D_) * T);
+  send_turns(T);
   Gpu::Vec v{.post_eps = c_.post_norm_eps, .scale = c_.residual_scale, .h = h_, .eps = c_.norm_eps, .n = D_, .T = T};
   // 転送中の重みを待つ間は、計算時間に数えない
   const auto acquire = [&] {
@@ -1060,13 +1081,13 @@ void Engine::step(const Job& j) {
     if (cancel_) fail(DENSIL_CANCELLED, tr("the step was cancelled", "ステップを取り消しました"));
     Layer& l = layers_[i];
     v.norm = l.attn_norm;
-    gpu_.vec(v, x_, tmp_);
+    gpu_.vec(v, x_);
     if (target < targets_.size() && targets_[target] == i) gpu_.copy_words(h_, feat_ + target * D_ * T, size_t(D_) * T), ++target;
     const bool sent = l.attn_place == DENSIL_PLACE_STREAMED;
-    attention(l, sent ? acquire() : l.attn_at, refs, seqs, x_, {0, T, T, T}, x_, f_);
+    attention(l, sent ? acquire() : l.attn_at, refs, seqs, T);
     if (sent) gpu_.stream_release();
     v.add = f_, v.post = l.attn_post, v.norm = l.ffn_norm, v.after = 1;
-    gpu_.vec(v, x_, tmp_);
+    gpu_.vec(v, x_);
     switch (l.place) {
       case DENSIL_PLACE_RESIDENT:
         gpu_ffn_step(l.ffn, l.vram, FF_, T);
@@ -1127,7 +1148,7 @@ void Engine::matmul(const Stack& m, uint8_t* p, const Act& x, const Span& t, flo
 void Engine::gpu_ffn_step(const Block& f, uint8_t* p, int ff, int T) {
   matmul(f.in, p, T, gu_);
   gpu_.activate(gu_, p_, ff, T, has(DENSIL_MODEL_GELU));
-  gpu_.vec({.h = p_, .n = ff, .T = T}, x_, tmp_);
+  gpu_.vec({.h = p_, .n = ff, .T = T}, x_);
   matmul(f.out, p + f.in.bytes, T, f_);
 }
 
@@ -1210,7 +1231,7 @@ void Engine::finish(const Job& j, const Gpu::Vec& last) {
   Gpu::Vec v = last;
   const int O = int(j.picks.size());
   v.norm = out_norm_, v.map = map_.dev, v.outputs = O;
-  gpu_.vec(v, x_, tmp_);
+  gpu_.vec(v, x_);
   if (mtp() || assistant()) gpu_.normalize(h_, out_norm_, v.eps, D_, v.T, hid_);
   choose(j);
 }
@@ -1255,11 +1276,11 @@ void Engine::read(const Job& j) {
   const auto start = Clock::now();
   const int T = int(j.tokens.size());
   const Wide& w = wide_;
+  if (ring_bytes_) streaming_ = false, gpu_.feed_start(ring_, ring_bytes_), feed_first(T);
   embed(j);
   densil_stats s{};
   times_.clear();
   step_wait_ns_ = step_ram_ns_ = step_igpu_bytes_ = 0;
-  if (ring_bytes_) streaming_ = false, gpu_.feed_start(ring_, ring_bytes_);
   gpu_.begin_span();
   std::vector<Refs> refs;
   gpu_.copy_words(read_refs_.host.dev, read_refs_.dev, read_words() * j.spans.size());
@@ -1268,45 +1289,105 @@ void Engine::read(const Job& j) {
     refs.push_back({reinterpret_cast<const Batch*>(p), p + sizeof(Batch) / 4, p + sizeof(Batch) / 4 + stride_, stride_});
   }
   gpu_.copy_words(h0_.dev, w.h, size_t(D_) * T);
+  send_turns(T);
   Gpu::Vec v{.post_eps = c_.post_norm_eps, .scale = c_.residual_scale, .h = w.h, .eps = c_.norm_eps, .n = D_, .T = T};
   size_t target = 0;
   for (uint32_t i = 0; i < c_.n_layer; ++i) {
     if (cancel_) fail(DENSIL_CANCELLED, tr("the step was cancelled", "ステップを取り消しました"));
     Layer& l = layers_[i];
     v.norm = l.attn_norm;
-    gpu_.vec(v, w.in, w.tmp);
+    gpu_.vec(v, w.in);
     // 中間特徴は、層ごとに INT8 にしておけば、まとめて INT8 にしたときと同じ値になる
-    if (target < targets_.size() && targets_[target] == i) gpu_.vec({.h = w.h, .n = D_, .T = T}, skip(w.feat, target++ * (D_ / GROUP) * T), nullptr);
+    if (target < targets_.size() && targets_[target] == i) gpu_.vec({.h = w.h, .n = D_, .T = T}, skip(w.feat, target++ * (D_ / GROUP) * T));
     uint8_t* attn = l.attn_at;
     if (l.attn_place == DENSIL_PLACE_STREAMED) {
       attn = gpu_.feed_room(l.attn.bytes());
       gpu_.feed(attn, l.attn_at, l.attn.bytes());
       gpu_.feed_ready();
     }
+    // 射影は、範囲によらず計算できる。まとめるほど速いので、α と β は全トークンを、QKV とゲートは FFN の領域に入るだけを、1 度に求める
+    if (l.linear) matmul(l.ctl, l.ctl_at, w.in, {0, T, T, T}, ctl_, 0, l.ctl.rows);
+    const int room = std::max(int(2 * ffn_floats_ / size_t(l.attn.in.rows)), int(c_.max_batch));
+    float* const in = size_t(room) * l.attn.in.rows <= 2 * ffn_floats_ ? gu_ : qkvg_;
+    int from = 0, have = 0;  // in にある範囲
     for (size_t k = 0; k < j.spans.size(); ++k) {
       const Span64& c = j.spans[k];
-      attention(l, attn, refs[k], 1, w.in, {c.first, c.count, T, T}, w.mid, w.f + c.first);
+      if (c.first == from + have) {
+        from = c.first, have = 0;
+        for (size_t e = k; e < j.spans.size() && have + j.spans[e].count <= room; ++e) have += j.spans[e].count;
+        matmul(l.attn.in, attn, w.in, {from, have, T, have}, in, 0, l.attn.in.rows);
+      }
+      mix(l, refs[k], 1, {c.first, c.count, have, T}, in + (c.first - from), ctl_ + c.first, skip(w.mid, size_t(c.first)), true);
       if (!l.linear) {
         gpu_.kv_store(l.window ? local_ : global_, refs[k], commit_order_.dev, c.count, l.kv, 1);
         continue;
       }
-      gpu_.linear_commit(states_, int(c.state), commit_order_.dev, c.count, l.kv, 1);
+      gpu_.linear_commit(states_, int(c.state), commit_order_.dev, c.count, l.kv, 1, false);
       const size_t at = states_.layer_bytes() * size_t(l.kv);
       if (c.save != DENSIL_NONE) gpu_.save(state_at(c.save) + at, state_at(c.state) + at, states_.layer_bytes());
     }
+    matmul(l.attn.out, attn + l.attn.in.bytes, w.mid, {0, T, T, T}, w.f, 0, l.attn.out.rows);
     v.add = w.f, v.post = l.attn_post, v.norm = l.ffn_norm, v.after = 1;
-    gpu_.vec(v, w.in, w.tmp);
+    gpu_.vec(v, w.in);
     read_ffn(l, T, s);
     v.add = w.f, v.post = l.ffn_post, v.after = l.out_scale;
     gpu_.flush();
   }
   v.map = map_.dev, v.outputs = 0;
-  gpu_.vec(v, x_, w.tmp);  // 最後の残差を足すだけ
+  gpu_.vec(v, x_);  // 最後の残差を足すだけ
   if (!draft_.empty()) read_draft(j, refs);
-  gpu_.vec({.h = w.h, .norm = out_norm_, .eps = c_.norm_eps, .n = D_, .T = T, .map = map_.dev, .outputs = int(j.picks.size())}, x_, nullptr);
+  gpu_.vec({.h = w.h, .norm = out_norm_, .eps = c_.norm_eps, .n = D_, .T = T, .map = map_.dev, .outputs = int(j.picks.size())}, x_);
   choose(j);
   gpu_.save_end();
   record(s, T, start);
+}
+
+// GPU 用の並びの p にある、1 つの行列
+static Mat part_of(const Stack& m, uint8_t* p, int row, int rows) {
+  const Stack::Part& part = *std::find_if(m.parts.begin(), m.parts.end(), [&](const auto& q) { return row < q.row + q.rows; });
+  return m.mat(p, part, row - part.row, rows);
+}
+// FFN の gate と up を、続けて計算できる大きさに分けたもの。
+Engine::Tiles Engine::tiles(const Layer& l, int T) {
+  uint8_t* const at = l.vram ? l.vram : l.pinned;
+  Tiles v{at ? part_of(l.ffn.in, at, 0, FF_) : l.gate, at ? part_of(l.ffn.in, at, FF_, FF_) : l.up};
+  v.one = !l.vram && v.gate.enc == v.up.enc && v.gate.factor == v.up.factor;
+  // 1 度に計算する行数。gate と up は 256 の倍数で、入る大きさのうち最も速いもの
+  int most = int(ffn_floats_ / size_t(T)) / GROUP;
+  if (!l.vram) most = std::min(most, int(ring_bytes_ / v.bytes(GROUP)));
+  const auto cost = [&](int k) { return v.one ? gpu_.matmul_cost(2 * FF_, 2 * k * GROUP, T) : 2 * gpu_.matmul_cost(FF_, k * GROUP, T); };
+  int best = most;
+  for (int k = most - 1; k > 0; --k)
+    if (cost(k) < cost(best)) best = k;
+  v.step = best * GROUP;
+  return v;
+}
+// gate と up の、行 a から n 行を GPU へ送る。形式が同じなら、続けて置いて 1 度に計算する
+Engine::Fed Engine::feed_tile(const Layer& l, const Tiles& v, int a, int n) {
+  Pool* const pool = l.pinned ? nullptr : &pool_;
+  uint8_t* const p = gpu_.feed_room(v.bytes(n));
+  Fed f{Mat::at(p, v.one ? 2 * n : n, D_, v.gate.enc), Mat::at(p + Mat::bytes(n, D_, v.gate.enc), n, D_, v.up.enc)};
+  f.gate.factor = v.gate.factor, f.up.factor = v.up.factor;
+  gpu_.feed(v.gate, a, n, f.gate, 0, pool), gpu_.feed(v.up, a, n, v.one ? f.gate : f.up, v.one ? n : 0, pool);
+  f.mark = gpu_.feed_mark();
+  return f;
+}
+// 最初に送る FFN の先頭を、ほかの準備より先に送り始める。GPU がそこへ着くまでに届く
+void Engine::feed_first(int T) {
+  fed_.clear();
+  for (const Layer& l : layers_) {
+    if (l.attn_place == DENSIL_PLACE_STREAMED) return;
+    if (l.vram) continue;
+    if (!l.pinned) return;
+    const Tiles v = tiles(l, T);
+    size_t sent = 0;
+    for (int a = 0; a < FF_; a += v.step) {
+      const int n = std::min(v.step, FF_ - a);
+      if ((sent += pages(v.bytes(n))) > ring_bytes_) return;
+      fed_.push_back(feed_tile(l, v, a, n));
+    }
+    return;
+  }
 }
 
 // 入力は wide_.in、結果は wide_.f。途中の値の置き場所に収まるよう、行を分けて全トークンを計算する。
@@ -1314,46 +1395,33 @@ void Engine::read_ffn(Layer& l, int T, densil_stats& s) {
   const Wide& w = wide_;
   const Span all{0, T, T, T};
   const bool gelu = has(DENSIL_MODEL_GELU);
-  // GPU 用の並びの p にある、1 つの行列
-  const auto find = [](const Stack& m, uint8_t* p, int row, int rows) {
-    const Stack::Part& part = *std::find_if(m.parts.begin(), m.parts.end(), [&](const auto& q) { return row < q.row + q.rows; });
-    return m.mat(p, part, row - part.row, rows);
-  };
   uint8_t* const at = l.vram ? l.vram : l.pinned;
-  const Mat gate = at ? find(l.ffn.in, at, 0, FF_) : l.gate, up = at ? find(l.ffn.in, at, FF_, FF_) : l.up, down = at ? find(l.ffn.out, at + l.ffn.in.bytes, 0, D_) : l.down;
-  Pool* const pool = at ? nullptr : &pool_;
-  const auto send = [&](const Mat& m, int from, int rows, const Mat& to, int row) { gpu_.feed(m, from, rows, to, row, pool); };
+  const Tiles v = tiles(l, T);
+  const Mat &gate = v.gate, &up = v.up, down = at ? part_of(l.ffn.out, at + l.ffn.in.bytes, 0, D_) : l.down;
   const auto bytes = [](const Mat& m, int rows) { return Mat::bytes(rows, m.cols, m.enc); };
-  // 1 度に計算する行数。gate と up は 256 の倍数で、小分けの大きさをそろえる
-  int most = int(ffn_floats_ / size_t(T)) / GROUP;
-  if (!l.vram) most = std::min(most, int(ring_bytes_ / (bytes(gate, GROUP) + bytes(up, GROUP))));
-  const int parts = ceil_div(FF_ / GROUP, most), step = ceil_div(FF_ / GROUP, parts) * GROUP;
-  const bool one = gate.enc == up.enc && gate.factor == up.factor;
-  for (int a = 0; a < FF_; a += step) {
-    const int n = std::min(step, FF_ - a);
+  for (int a = 0; a < FF_; a += v.step) {
+    const int n = std::min(v.step, FF_ - a);
     if (l.vram) {
       gpu_.matmul(rows_of(gate, a, n), w.in, all, gu_);
       gpu_.matmul(rows_of(up, a, n), w.in, all, gu_ + size_t(n) * T);
     } else {
-      uint8_t* const p = gpu_.feed_room(bytes(gate, n) + bytes(up, n));
-      // 形式が同じなら、続けて置いて 1 度に計算する
-      Mat g = Mat::at(p, one ? 2 * n : n, D_, gate.enc), u = Mat::at(p + bytes(gate, n), n, D_, up.enc);
-      g.factor = gate.factor, u.factor = up.factor;
-      send(gate, a, n, g, 0), send(up, a, n, one ? g : u, one ? n : 0);
-      gpu_.feed_ready();
-      gpu_.matmul(g, w.in, all, gu_);
-      if (!one) gpu_.matmul(u, w.in, all, gu_ + size_t(n) * T);
+      const size_t i = size_t(a / v.step);
+      const Fed f = i < fed_.size() ? fed_[i] : feed_tile(l, v, a, n);
+      gpu_.feed_wait(f.mark);
+      gpu_.matmul(f.gate, w.in, all, gu_);
+      if (!v.one) gpu_.matmul(f.up, w.in, all, gu_ + size_t(n) * T);
     }
     gpu_.activate(gu_, p_, n, T, gelu);
-    gpu_.vec({.h = p_, .n = n, .T = T}, skip(w.mid, size_t(a / GROUP) * T), nullptr);
+    gpu_.vec({.h = p_, .n = n, .T = T}, skip(w.mid, size_t(a / GROUP) * T));
   }
+  if (!l.vram) fed_.clear();
   const int rows = l.vram ? D_ : std::min(D_, int(ring_bytes_ / bytes(down, 32)) * 32);
   for (int a = 0; a < D_; a += rows) {
     const int n = std::min(rows, D_ - a);
     Mat m = rows_of(down, a, n);
     if (!l.vram) {
       m = Mat::at(gpu_.feed_room(bytes(down, n)), n, FF_, down.enc), m.factor = down.factor;
-      send(down, a, n, m, 0);
+      gpu_.feed(down, a, n, m, 0, at ? nullptr : &pool_);
       gpu_.feed_ready();
     }
     gpu_.matmul(m, w.mid, all, w.f + size_t(a) * T);
@@ -1447,7 +1515,7 @@ void Engine::commit(uint64_t ticket, const densil_commit* commits, uint32_t n) {
   } else if (mtp()) {
     commit_mtp(r, count, positions.data(), 0);
   } else if (!draft_.empty()) {
-    gpu_.vec({.h = feat_, .n = int(dc_.n_targets) * D_, .T = int(last_.tokens.size()), .map = commit_src_.dev, .outputs = count}, x_, tmp_);
+    gpu_.vec({.h = feat_, .n = int(dc_.n_targets) * D_, .T = int(last_.tokens.size()), .map = commit_src_.dev, .outputs = count}, x_);
     commit_draft(r, x_, {0, count, count, count}, positions.data(), 0);
   }
   gpu_.end_span();
@@ -1458,12 +1526,13 @@ void Engine::commit(uint64_t ticket, const densil_commit* commits, uint32_t n) {
 void Engine::commit_draft(const Refs& r, const Act& x, const Span& t, const uint32_t* positions, int at) {
   const int n = t.count, q = int(dc_.n_head) * HEAD_DIM, kv = int(dc_.n_kv_head) * HEAD_DIM;
   for (int i = 0; i < n; ++i) fill_rope(commit_rope_.host, at + i, positions[i], dc_.rope_theta, HEAD_DIM);
+  gpu_.copy_words(commit_rope_.dev + size_t(at) * HEAD_DIM, commit_rope_at_, size_t(n) * HEAD_DIM);
   matmul(feat_in_, feat_at_, x, t, f_, 0, feat_in_.rows);
-  gpu_.vec({.h = f_, .norm = feat_norm_, .eps = dc_.norm_eps, .n = D_, .T = n}, x_, tmp_);
+  gpu_.vec({.h = f_, .norm = feat_norm_, .eps = dc_.norm_eps, .n = D_, .T = n}, x_);
   for (int l = 0; l < int(dc_.n_layer); ++l) {
     const DraftLayer& y = draft_[size_t(l)];
     matmul(y.attn.in, y.attn_at, n, qkvg_, q, 2 * kv);
-    gpu_.qkv({&draft_kv_, l, int(dc_.window), 0, dc_.norm_eps, y.q_norm, y.k_norm, commit_rope_.dev + size_t(at) * HEAD_DIM, true}, qkvg_, n, q_);
+    gpu_.qkv({&draft_kv_, l, int(dc_.window), 0, dc_.norm_eps, y.q_norm, y.k_norm, commit_rope_at_, true}, qkvg_, n, q_);
   }
   gpu_.kv_store(draft_kv_, r, commit_order_.dev, n);
 }
@@ -1497,17 +1566,18 @@ void Engine::gather_mtp(const densil_commit* commits, uint32_t n) {
   gpu_.end_span();
 }
 void Engine::enter_mtp(int T) {
-  gpu_.vec({.h = cat_, .n = 2 * D_, .T = T}, x_, nullptr);
+  gpu_.vec({.h = cat_, .n = 2 * D_, .T = T}, x_);
   matmul(feat_in_, feat_at_, T, h_);
-  gpu_.vec({.h = h_, .norm = draft_[0].attn_norm, .eps = dc_.norm_eps, .n = D_, .T = T}, x_, nullptr);
+  gpu_.vec({.h = h_, .norm = draft_[0].attn_norm, .eps = dc_.norm_eps, .n = D_, .T = T}, x_);
 }
 // 採用したトークンの、MTP の層の KV を作る。
 void Engine::commit_mtp(const Refs& r, int n, const uint32_t* positions, int at) {
   const DraftLayer& y = draft_[0];
   for (int i = 0; i < n; ++i) fill_rope(commit_rope_.host, at + i, positions[i], dc_.rope_theta, rope_dims_, rope_factors_.empty() ? nullptr : rope_factors_.data());
+  gpu_.copy_words(commit_rope_.dev + size_t(at) * rope_dims_, commit_rope_at_, size_t(n) * rope_dims_);
   enter_mtp(n);
   matmul(y.attn.in, y.attn_at, n, qkvg_, QD_, 2 * KD_);
-  gpu_.qkv({&draft_kv_, 0, 0, 0, dc_.norm_eps, y.q_norm, y.k_norm, commit_rope_.dev + size_t(at) * rope_dims_, has(DENSIL_MODEL_HALF_ROPE), rope_dims_}, qkvg_, n, q_);
+  gpu_.qkv({&draft_kv_, 0, 0, 0, dc_.norm_eps, y.q_norm, y.k_norm, commit_rope_at_, has(DENSIL_MODEL_HALF_ROPE), rope_dims_}, qkvg_, n, q_);
   gpu_.kv_store(draft_kv_, r, commit_order_.dev, n);
 }
 
@@ -1522,11 +1592,11 @@ void Engine::mtp_step(const Refs& r, int n, int depth) {
   const Gpu::Attn at{&draft_kv_, 0, 0, int(dc_.n_head), eps, y.q_norm, y.k_norm, draft_rope_.dev, has(DENSIL_MODEL_HALF_ROPE), rope_dims_, depth * n};
   gpu_.qkv(at, qkvg_, n, q_);
   gpu_.attend(at, r, q_, qkvg_ + size_t(QD_ + 2 * KD_) * n, n, att_);
-  gpu_.vec({.h = att_, .n = QD_, .T = n}, x_, nullptr);
+  gpu_.vec({.h = att_, .n = QD_, .T = n}, x_);
   matmul(y.attn.out, y.attn_at + y.attn.in.bytes, n, f_);
-  gpu_.vec({.add = f_, .h = h_, .norm = y.ffn_norm, .eps = eps, .n = D_, .T = n}, x_, nullptr);
+  gpu_.vec({.add = f_, .h = h_, .norm = y.ffn_norm, .eps = eps, .n = D_, .T = n}, x_);
   gpu_ffn_step(y.ffn, y.ffn_at, FF_, n);
-  gpu_.vec({.add = f_, .h = h_, .norm = draft_norm_, .eps = eps, .n = D_, .T = n}, x_, nullptr);
+  gpu_.vec({.add = f_, .h = h_, .norm = draft_norm_, .eps = eps, .n = D_, .T = n}, x_);
   gpu_.normalize(h_, draft_norm_, eps, D_, n, tmp_);
 }
 
@@ -1552,13 +1622,13 @@ void Engine::assist_step(const Refs& r, int n) {
   const int d = int(dc_.d_model), heads = int(dc_.n_head);
   gpu_.copy_words(draft_h0_.dev, cat_, size_t(D_) * n);
   gpu_.copy_words(tmp_, cat_ + size_t(D_) * n, size_t(D_) * n);
-  gpu_.vec({.h = cat_, .n = 2 * D_, .T = n}, x_, nullptr);
+  gpu_.vec({.h = cat_, .n = 2 * D_, .T = n}, x_);
   matmul(feat_in_, feat_at_, n, h_);
   Gpu::Vec v{.post_eps = dc_.norm_eps, .scale = c_.residual_scale, .h = h_, .eps = dc_.norm_eps, .n = d, .T = n};
   for (size_t l = 0; l < draft_.size(); ++l) {
     const DraftLayer& y = draft_[l];
     v.norm = y.attn_norm;
-    gpu_.vec(v, x_, tmp_);
+    gpu_.vec(v, x_);
     matmul(y.attn.in, y.attn_at, n, qkvg_);
     // 本体の、同じ種類の最後の層
     const KvPool& kv = y.local ? local_ : global_;
@@ -1566,15 +1636,15 @@ void Engine::assist_step(const Refs& r, int n) {
     at.scale = c_.attn_scale, at.only_q = true;
     gpu_.qkv(at, qkvg_, n, q_);
     gpu_.attend(at, r, q_, nullptr, n, att_);
-    gpu_.vec({.h = att_, .n = heads * y.hd, .T = n}, x_, tmp_);
+    gpu_.vec({.h = att_, .n = heads * y.hd, .T = n}, x_);
     matmul(y.attn.out, y.attn_at + y.attn.in.bytes, n, f_);
     v.add = f_, v.post = y.attn_post, v.norm = y.ffn_norm, v.after = 1;
-    gpu_.vec(v, x_, tmp_);
+    gpu_.vec(v, x_);
     gpu_ffn_step(y.ffn, y.ffn_at, int(dc_.d_ff), n);
     v.add = f_, v.post = y.ffn_post, v.after = y.out_scale;
   }
   v.norm = draft_norm_;
-  gpu_.vec(v, x_, tmp_);
+  gpu_.vec(v, x_);
   matmul(feat_out_, feat_out_at_, n, tmp_);
 }
 
@@ -1696,17 +1766,17 @@ void Engine::draft_some(const densil_draft* d, int n, uint32_t* ids, float* scor
     gpu_.normalize(h_, y.attn_norm, eps, D_, T, tmp_);
     gpu_.matmul_bf16(y.attn_conv, 2 * taps, D_, tmp_, T, dyn_);
     conv(tmp_, y.attn_base, 0, f_, false);
-    gpu_.vec({.h = f_, .n = D_, .T = T}, x_, tmp_);
+    gpu_.vec({.h = f_, .n = D_, .T = T}, x_);
     matmul(y.attn.in, y.attn_at, T, qkvg_);
     gpu_.qkv(at, qkvg_, T, q_);
     gpu_.attend(at, r, q_, nullptr, T, att_);
-    gpu_.vec({.h = att_, .n = heads * HEAD_DIM, .T = T}, x_, tmp_);
+    gpu_.vec({.h = att_, .n = heads * HEAD_DIM, .T = T}, x_);
     matmul(y.attn.out, y.attn_at + y.attn.in.bytes, T, f_);
     conv(f_, y.attn_base, 1, h_, true);
     gpu_.normalize(h_, y.ffn_norm, eps, D_, T, tmp_);
     gpu_.matmul_bf16(y.ffn_conv, 2 * taps, D_, tmp_, T, dyn_);
     conv(tmp_, y.ffn_base, 0, f_, false);
-    gpu_.vec({.h = f_, .n = D_, .T = T}, x_, tmp_);
+    gpu_.vec({.h = f_, .n = D_, .T = T}, x_);
     gpu_ffn_step(y.ffn, y.ffn_at, ff, T);
     conv(f_, y.ffn_base, 1, h_, true);
   }
@@ -1718,7 +1788,7 @@ void Engine::draft_some(const densil_draft* d, int n, uint32_t* ids, float* scor
   const auto row = [&](const HostMem& m, uint32_t id) { return reinterpret_cast<const uint16_t*>(m.data()) + size_t(id) * R; };
   for (int i = 0; i < n; ++i) {
     for (int o = 0; o < O; ++o) map_.host[o] = uint32_t(i * B + 1 + o);
-    gpu_.vec({.h = tmp_, .n = D_, .T = T, .map = map_.dev, .outputs = O}, x_, nullptr);
+    gpu_.vec({.h = tmp_, .n = D_, .T = T, .map = map_.dev, .outputs = O}, x_);
     matmul(head_, head_at_, O, raw_);
     gpu_.logits(raw_, {V_, O, 1, 0, nullptr, {}}, logits_);
     gpu_.top_k(logits_, V_, O, K, sampler_, cand_ids_.dev, cand_values_.dev);

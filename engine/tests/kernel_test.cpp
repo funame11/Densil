@@ -160,7 +160,7 @@ TEST(Activation, CpuAndGpuMatchTheReference) {
     const Input x(p);
     const auto q = gpu().share<int8_t>(n * T);
     const auto sum = gpu().share<float>(n / GROUP * T), scale = gpu().share<float>(n / GROUP * T);
-    gpu().vec({.h = out.dev, .n = n, .T = T}, {q.dev, sum.dev, scale.dev}, nullptr);
+    gpu().vec({.h = out.dev, .n = n, .T = T}, {q.dev, sum.dev, scale.dev});
     gpu().sync();
     EXPECT_TRUE(same(out.host, want.data(), want.size())) << "GPU T=" << T;
     const auto check = [&](const char* who) {
@@ -216,13 +216,13 @@ TEST(Norm, ResidualAndSelection) {
     std::copy(v.begin(), v.end(), s.host);
     return s;
   };
-  const auto hs = put(interleave(h)), as = put(interleave(add)), ps = put(post), ns = put(norm), tmp = gpu().share<float>(n * T);
+  const auto hs = put(interleave(h)), as = put(interleave(add)), ps = put(post), ns = put(norm);
   const auto map = gpu().share<uint32_t>(2);
   map.host[0] = 1, map.host[1] = 4;
   const auto q = gpu().share<int8_t>(n * 2);
   const auto sum = gpu().share<float>(n / GROUP * 2), scale = gpu().share<float>(n / GROUP * 2);
   gpu().vec({.add = as.dev, .post = ps.dev, .post_eps = 1e-8f, .h = hs.dev, .norm = ns.dev, .eps = 1e-5f, .n = n, .T = T, .map = map.dev, .outputs = 2},
-            {q.dev, sum.dev, scale.dev}, tmp.dev);
+            {q.dev, sum.dev, scale.dev});
   gpu().sync();
   for (int t = 0; t < T; ++t) {
     auto want = ref::rms_norm(add[t], &post, 1e-8);

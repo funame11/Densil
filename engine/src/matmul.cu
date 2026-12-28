@@ -1,4 +1,5 @@
 // 行列積: INT4、ggml の Q2〜Q8、F16、BF16。IQ 系は matmul_iq.cu にある。
+#include "floats.cuh"
 #include "matmul.cuh"
 
 namespace densil {
@@ -213,8 +214,14 @@ __global__ void k_matmul_half(const uint8_t* codes, const uint8_t*, const uint8_
     for (int j = 0; j < N; ++j)
 #pragma unroll
       for (int i = 0; i < 8; ++i) s[j][i] = 0;
+    uint4 ahead[8];
+#pragma unroll 8
     for (int u = 0; u < 32; ++u) {
-      const uint4 v = w[(g * 32 + u) * 32];
+      // 1 つずつ届くのを待たないよう、8 つまとめて読む
+      if (u % 8 == 0)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ahead[i] = w[(g * 32 + u + i) * 32];
+      const uint4 v = ahead[u % 8];
       const unsigned c[4] = {v.x, v.y, v.z, v.w};
       float f[8];
 #pragma unroll
@@ -226,7 +233,11 @@ __global__ void k_matmul_half(const uint8_t* codes, const uint8_t*, const uint8_
       for (int j = 0; j < N; ++j) {
         const int* q = sx + (h * N + j) * 64 + u * 2;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s[j][i] = fmaf(f[i], float(int8_t(q[i / 4] >> i % 4 * 8)), s[j][i]);
+        for (int k = 0; k < 2; ++k) {
+          const float4 v = floats(q[k]);
+          float* const y = s[j] + k * 4;
+          y[0] = fmaf(f[k * 4], v.x, y[0]), y[1] = fmaf(f[k * 4 + 1], v.y, y[1]), y[2] = fmaf(f[k * 4 + 2], v.z, y[2]), y[3] = fmaf(f[k * 4 + 3], v.w, y[3]);
+        }
       }
     }
 #pragma unroll
@@ -237,6 +248,13 @@ __global__ void k_matmul_half(const uint8_t* codes, const uint8_t*, const uint8_
   }
   if (on)
     for (int j = 0; j < valid; ++j) out[size_t(row) * To + from + j] = acc[j] * factor;
+}
+
+// 行の少ない行列(線形 Attention の α と β など)は、トークンを細かく分けないと、GPU の大半が空く
+template <Enc E>
+void launch_half(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out) {
+  const auto pick = [](auto n) { return k_matmul_half<n(), E>; };
+  m.rows > MB ? launch<16>(s, m, x, t, out, pick) : t.count > 128 ? launch<8>(s, m, x, t, out, pick) : launch<2>(s, m, x, t, out, pick);
 }
 
 }  // namespace
@@ -255,8 +273,8 @@ bool matmul(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* ou
     LAUNCH(Enc::Q2K, 32, (k_matmul_ggml<n(), Enc::Q2K>));
     LAUNCH(Enc::Q3K, 32, (k_matmul_ggml<n(), Enc::Q3K>));
     LAUNCH(Enc::Q5K, 32, (k_matmul_ggml<n(), Enc::Q5K>));
-    LAUNCH(Enc::F16, 16, (k_matmul_half<n(), Enc::F16>));
-    LAUNCH(Enc::Bf16, 16, (k_matmul_half<n(), Enc::Bf16>));
+    case Enc::F16: launch_half<Enc::F16>(s, m, x, t, out); return true;
+    case Enc::Bf16: launch_half<Enc::Bf16>(s, m, x, t, out); return true;
     default: return matmul_iq(s, m, x, t, out) || matmul_block(s, m, x, t, out);
   }
 }
