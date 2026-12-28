@@ -186,7 +186,7 @@ struct Row {
     s[0] = s[1] = 1;
     if constexpr (E == Enc::Q2K || E == Enc::Q3K) {
       constexpr int AT = E == Enc::Q3K ? 2 : 0;
-      if (E == Enc::Q3K && k == 0) load(0, h), load(1, h + 4);
+      if (E == Enc::Q3K && k % 4 == 0) load(0, h), load(1, h + 4);
       if (k % 4 == 0) load(AT + k / 2, c), load(AT + k / 2 + 1, c + 4);
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
@@ -200,7 +200,7 @@ struct Row {
       }
       return E == Enc::Q3K ? 4 : 0;
     } else if constexpr (E == Enc::Q5K) {
-      if (k == 0) load(0, h), load(1, h + 4);
+      if (k % 4 == 0) load(0, h), load(1, h + 4);
       if (k % 2 == 0) load(2 + k, c), load(3 + k, c + 4);
 #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] = (c[i] >> k % 2 * 4 & 0x0F0F0F0F) | (h[i] >> k & 0x01010101) << 4;

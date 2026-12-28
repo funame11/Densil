@@ -10,7 +10,7 @@ use densil_format::dnst::{Draft, Entry, Index};
 /// 1 回にまとめて計算するトークン数の上限。
 pub const MAX_BATCH: u32 = 64;
 /// 長い入力を、重みを 1 度読む間にまとめて計算するトークン数の上限。
-pub const MAX_READ: u32 = 256;
+pub const MAX_READ: u32 = 512;
 /// KV を管理する単位(トークン数)。
 pub const KV_BLOCK: u32 = 256;
 /// 送り先を交互に使うための段数。
@@ -60,8 +60,9 @@ impl Shape {
         let global_blocks = tokens.div_ceil(KV_BLOCK).max(sequences);
         let window = c.layers.iter().filter_map(|l| l.window);
         let window = window.chain(draft.map(|d| d.window)).max().unwrap_or(0);
-        // 1 つの系列が、MAX_READ トークンを計算する間に使うブロックは、端の 2 つを含めてこの数まで
-        let each = (window.div_ceil(KV_BLOCK) + 2).min(context.div_ceil(KV_BLOCK));
+        // 1 つの系列が、MAX_READ トークンを計算する間に使うブロックは、端数の 1 つを含めてこの数まで
+        let each = (window.div_ceil(KV_BLOCK) + MAX_READ.div_ceil(KV_BLOCK) + 1)
+            .min(context.div_ceil(KV_BLOCK));
         Ok(Self {
             context,
             sequences,
@@ -259,8 +260,8 @@ fn linear_work_bytes(c: &ModelConfig) -> u64 {
     let dim = u64::from(LinearConfig::HEAD_DIM);
     // 畳み込みの入力、K、更新量は f16。減衰は f32
     let each = (u64::from(l.channels()) + (keys + heads) * dim) * 2 + heads * 4;
-    let once = ((keys + heads) * dim + 2 * heads) * 4;
-    (layers * each + once) * u64::from(MAX_BATCH) + 6 * PAGE
+    let once = (keys + heads) * dim * 4;
+    (layers * each + once) * u64::from(MAX_BATCH) + 8 * heads * u64::from(MAX_READ) + 6 * PAGE
 }
 
 /// 行列の入力の、最大の幅。
@@ -329,17 +330,11 @@ fn work_bytes(c: &ModelConfig, s: Shape, sums: bool, mtp: bool) -> u64 {
     // 行列の入力、隠れ状態、正規化の途中、FFN の出力。その後ろに、補正前後のロジット
     let step = input_bytes(widest, t, sums) + 3 * d * t * 4;
     let logits = vocab * 8 * u64::from(s.picks);
-    // まとめて読むときは、同じ領域を、行列の入力 2 つ、FFN の出力、正規化の途中に使う。隠れ状態と、
+    // まとめて読むときは、同じ領域を、行列の入力 2 つと FFN の出力に使う。隠れ状態と、
     // MTP に渡す埋め込みは、ロジットを求める間も残す
-    let middle = ff.max(q.max(out.into()) * t / r + GROUP as u64);
+    let middle = ff.max(q).max(out.into());
     let whole = d * r * 4;
-    let read = input_bytes(d, r, sums) + input_bytes(middle, r, sums);
-    let read = read
-        + if c.structure.post_norm {
-            2 * whole
-        } else {
-            whole
-        };
+    let read = input_bytes(d, r, sums) + input_bytes(middle, r, sums) + whole;
     let kept = if mtp { 2 * whole } else { whole };
     let shared = (step + logits).max(step.max(read) + kept);
     // QKV とゲート、Q、Attention の出力 / gate と up、その積
@@ -350,6 +345,8 @@ fn work_bytes(c: &ModelConfig, s: Shape, sums: bool, mtp: bool) -> u64 {
     // まとめて読むときの、範囲ごとの表
     let tables = (r / t + 2 * u64::from(s.sequences))
         * u64::from(6 * 1024 + 8 * s.context.div_ceil(KV_BLOCK));
+    // RoPE の表
+    let ropes = 2 * u64::from(c.heads(true).dim.max(c.heads(false).dim)) * r * 4;
     let states = state_bytes(c) * u64::from(s.sequences) + linear_work_bytes(c);
-    shared + floats * t * 4 + sampler + tables + states + (16 << 20)
+    shared + floats * t * 4 + sampler + tables + ropes + states + (16 << 20)
 }

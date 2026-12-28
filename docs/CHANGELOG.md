@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **Long inputs are read about 3 times faster.** Reading 4,096 tokens now takes 22 seconds instead of 63 with Qwen3.8 27B, and 19 instead of 67 with Muse Glimmer 1.5 30B ([measurements](BASELINE.md#speed-of-reading-input)). Short prompts get their first token sooner too. The replies do not change. Input that arrives while another request is generating is read at the same speed as before.
+- **Long inputs are read 6 to 8 times faster.** Reading 4,096 tokens now takes 10 seconds instead of 63 with Qwen3.8 27B, and 8 instead of 67 with Muse Glimmer 1.5 30B ([measurements](BASELINE.md#speed-of-reading-input)). Short prompts get their first token sooner too. The replies do not change. Input that arrives while another request is generating is read at the same speed as before.
 - For developers: the engine ABI is now 10.
 
 ## 0.2.0 (2026-12-25)

@@ -144,9 +144,25 @@ class Engine {
   void matmul(const Stack& m, uint8_t* p, int T, float* out, int from, int rows) { matmul(m, p, x_, {0, T, T, T}, out, from, rows); }  // 行 [from, from + rows) だけ
   void matmul(const Stack& m, uint8_t* p, const Act& x, const Span& t, float* out, int from, int rows);
   // x のうち t の範囲のトークンについて、Attention の結果を [D][t.out] の out に書く。y は途中の入力の置き場所
-  void attention(const Layer& l, uint8_t* p, const Refs& r, int seqs, const Act& x, const Span& t, const Act& y, float* out);
+  void send_turns(int T);
+  void attention(const Layer& l, uint8_t* p, const Refs& r, int seqs, int T);
+  void mix(const Layer& l, const Refs& r, int seqs, const Span& t, const float* in, const float* ctl, const Act& y, bool chain);
   void gpu_ffn_step(const Block& f, uint8_t* p, int ff, int T);
   void ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point start);
+  struct Tiles {
+    Mat gate, up;
+    bool one = false;  // gate と up を 1 つの行列として計算できる
+    int step = 0;
+    size_t bytes(int n) const { return Mat::bytes(n, gate.cols, gate.enc) + Mat::bytes(n, up.cols, up.enc); }
+  };
+  struct Fed {
+    Mat gate, up;
+    int mark = 0;
+  };
+  std::vector<Fed> fed_;  // 先に送った、最初の FFN の先頭
+  Tiles tiles(const Layer& l, int T);
+  Fed feed_tile(const Layer& l, const Tiles& v, int a, int n);
+  void feed_first(int T);
   void read_ffn(Layer& l, int T, densil_stats& s);
   void finish(const Job& j, const Gpu::Vec& last);
   void choose(const Job& j);  // x_ から、次のトークンを選ぶ
@@ -229,7 +245,7 @@ class Engine {
   // 通常のステップの x_、h_、tmp_、f_、raw_、logits_ と、まとめて読むときの値は、同じ領域を使い分ける
   uint8_t* work_ = nullptr;
   struct Wide {
-    float *h, *f, *tmp, *emb;  // [D][T]
+    float *h, *f, *emb;  // [D][T]
     Act in, mid;               // D 個と、FFN の幅の入力
     Act feat;                  // ドラフターに渡す中間特徴。feat_ に置く
   } wide_{};
@@ -262,6 +278,8 @@ class Engine {
   };
   std::vector<Turn> turns_;
   std::vector<Shared<float>> rope_;
+  std::vector<float*> rope_at_;  // その写し
+  float *temp_at_ = nullptr, *commit_rope_at_ = nullptr;
   Shared<uint32_t> map_, mask_;
   Shared<Draw> draws_;
   Shared<densil_output> out_;

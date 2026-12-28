@@ -14,5 +14,10 @@ bool matmul(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* ou
 bool matmul_iq(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);  // IQ 系だけ
 bool matmul_block(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);  // 短いブロックの形式だけ
 bool matmul_open(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);  // RAM 用に開いた並びだけ
+// Tensor Core を使う(RTX 30 シリーズ以降)。結果は matmul と同じ。計算できない形式なら false
+bool matmul_tensor(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);
+// matmul_tensor が使うブロックの数
+int tensor_blocks(int rows, int count);
+bool matmul_tensor_open(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out);
 
 }  // namespace densil
