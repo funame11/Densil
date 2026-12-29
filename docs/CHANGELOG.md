@@ -2,7 +2,9 @@
 
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-29)
+
+Long conversations are read again far less often. Models set up with 0.2 keep working as they are.
 
 - **Long conversations are no longer read again after an interruption.** The KV cache that does not fit in VRAM now moves to RAM instead of being discarded. With Muse Glimmer 1.5 30B, a 4,600-token conversation interrupted by a short request continues in 1.2 seconds instead of 10; the longer the conversation, the larger the difference. Speed, VRAM use and replies do not change. It uses up to 2 GiB of free RAM.
 - **Changing the reasoning effort or the date no longer makes Densil read a long conversation again.** This applies to Muse Glimmer. After changing the effort in a 7,200-token conversation, the reply starts in 1.4 to 1.7 seconds. Only the part around the changed setting is recomputed and the rest is reused, so the result differs slightly from reading everything again. On average, the difference is within the tolerance of the quality tests ([measurements](QUALITY.md#approximation-when-the-reasoning-effort-changes)).

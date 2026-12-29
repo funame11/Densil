@@ -19,7 +19,7 @@
 | Driver | One that supports CUDA 13 (580 or newer) |
 | CPU | AVX2, FMA and F16C (most CPUs since about 2013) |
 | RAM | 32 GB |
-| Disk | About 35 GB during setup, then 8–19 GB per model. An SSD is recommended |
+| Disk | About 35 GB during setup, then 8–19 GB per model. The API server also saves conversations, up to 8 GB ([details](API.md#saved-conversations)). An SSD is recommended |
 
 You don't need the CUDA Toolkit or Python. If your PC has an Intel integrated GPU, Densil uses it automatically.
 
@@ -123,6 +123,7 @@ After updating from 0.1.0, the first start measures your PC, which takes about 3
 |---|---|
 | Densil | `%LOCALAPPDATA%\Programs\Densil` |
 | Models | `%LOCALAPPDATA%\densil\models` (files that point to your own GGUFs are in `links` inside it) |
+| Conversations saved by the API server (encrypted) | `%LOCALAPPDATA%\densil\kv` |
 | Speed measurements and the language setting | `%LOCALAPPDATA%\densil` |
 
 ## Uninstall
