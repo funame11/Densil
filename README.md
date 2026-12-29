@@ -24,7 +24,7 @@
 
 <p align="center"><sub><b>English</b> · <a href="README.ja.md">日本語</a></sub></p>
 
-**Free, open source, and yours to run.** Your NVIDIA GPU, CPU and integrated GPU share the work of a single model. Densil never changes the output to go faster: however the work is split, drafted ahead or batched, the same PC gives the same reply.
+**Free, open source, and yours to run.** Your NVIDIA GPU, CPU and integrated GPU share the work of a single model. However the work is split, drafted ahead or batched, the same PC gives the same reply. There is one exception: when the reasoning effort or the date changes partway through a Muse Glimmer conversation, Densil uses [an approximation](docs/QUALITY.md#approximation-when-the-reasoning-effort-changes) to cut the wait.
 
 ## Models
 
