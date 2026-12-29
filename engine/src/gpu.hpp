@@ -29,6 +29,7 @@ struct KvPool {
   size_t row() const { return size_t(dim) * (q8 ? 1 : 2); }
   size_t block_rows() const { return size_t(heads) * KV_BLOCK; }
   size_t layer_rows() const { return block_rows() * blocks; }
+  size_t block_bytes() const { return 2 * layers * block_rows() * (row() + (q8 ? 4 : 0)); }  // 全層の 1 ブロック
 };
 
 // 線形 Attention の状態。1 つの枠が、1 つの系列の全層の状態を持つ。枠の中は、層ごとに次の順に続く。
@@ -166,6 +167,9 @@ class Gpu {
   void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n, int first, int layers);
   void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n) { kv_store(p, r, src, n, 0, p.layers); }
   void kv_copy(const KvPool& p, uint32_t from, uint32_t to);
+  // 1 つのブロックを、RAM の block_bytes() バイトへ移すか、そこから戻す。RAM は普通のメモリでよい
+  void kv_save(const KvPool& p, uint32_t from, uint8_t* to);
+  void kv_load(const KvPool& p, const uint8_t* from, uint32_t to);
 
   // --- 線形 Attention(Gated DeltaNet)---
   struct Linear {

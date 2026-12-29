@@ -288,6 +288,10 @@ const HELP: &[(&str, &str)] = &[
         "同時に進めるリクエストの数。省略すると、速さを保てる範囲で 4 まで",
     ),
     (
+        "Most disk space for saved conversations, in GiB. They continue without being read again after a restart. 0 saves nothing",
+        "終わった会話を残すディスクの上限(GiB)。起動し直しても、読み直さずに続けられる。0 なら残さない",
+    ),
+    (
         "Most requests to keep waiting. Beyond this, the server returns 503",
         "待たせておくリクエストの上限。超えると 503 を返す",
     ),

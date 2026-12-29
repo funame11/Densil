@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 fn request(r: &Runtime, text: &str, max_tokens: u32) -> Result<Request> {
     Ok(Request {
+        loose: Vec::new(),
+        shared: 0,
         prompt: r.tokenizer.encode(text)?,
         params: Params {
             max_tokens,

@@ -55,6 +55,8 @@ fn case(
     Ok(Case {
         name,
         request: Request {
+            loose: Vec::new(),
+            shared: 0,
             prompt: r.tokenizer.encode(&prompt)?,
             params: Params {
                 max_tokens: n,

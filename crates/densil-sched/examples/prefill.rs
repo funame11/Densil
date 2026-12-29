@@ -58,6 +58,8 @@ fn main() -> Result<()> {
         r.sched.forget();
         let before = r.engine_stats()?;
         r.sched.submit(Request {
+            loose: Vec::new(),
+            shared: 0,
             prompt: text[..tokens as usize].to_vec(),
             params: Params {
                 max_tokens: n,

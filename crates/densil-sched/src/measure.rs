@@ -232,6 +232,7 @@ impl Bench {
             draft: None,
             states: 1,
             saved_states: 0,
+            saved_blocks: [0; 2],
         };
         let engine = Native::build(&index, &c, &mut |t, b| {
             fill(t.encoding, b);

@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -122,6 +122,9 @@ pub struct Config {
     pub global_head_dim: u32,
     /// まとめて読むトークン数の上限。0 なら使わない。
     pub max_read: u32,
+    /// KV のブロックを RAM に置く数。
+    pub saved_global_blocks: u32,
+    pub saved_local_blocks: u32,
     pub reserved: u32,
 }
 
@@ -388,6 +391,7 @@ api! {
     draft = b"densil_draft_run\0": fn(E, *const Draft, u32, *mut u32, *mut f32, *mut u32) -> Status;
     kv_copy = b"densil_kv_copy\0": fn(E, *const u32, u32, *const u32, u32) -> Status;
     state_copy = b"densil_state_copy\0": fn(E, *const u32, u32) -> Status;
+    saved_data = b"densil_saved_data\0": fn(E, u32, u32, *mut *mut c_void, *mut u64) -> Status;
     set_places = b"densil_engine_set_places\0": fn(E, *const u32, u32) -> Status;
     set_igpu_share = b"densil_engine_set_igpu_share\0": fn(E, f32, f32) -> Status;
     info = b"densil_engine_info\0": fn(E, *mut Info) -> Status;

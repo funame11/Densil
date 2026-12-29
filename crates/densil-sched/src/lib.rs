@@ -7,8 +7,10 @@ pub mod measure;
 pub mod pressure;
 pub mod runtime;
 pub mod sched;
+mod seal;
 pub mod small;
 pub mod spec;
+pub mod store;
 pub mod timing;
 pub mod tuner;
 #[cfg(test)]

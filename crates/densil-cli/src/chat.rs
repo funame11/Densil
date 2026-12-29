@@ -106,7 +106,7 @@ fn encode(r: &Runtime, messages: &[Value], reasoning: Option<&str>) -> Result<(V
 }
 
 pub fn run(a: Run) -> Result<()> {
-    let mut r = a.open.start(1, Config::default())?;
+    let mut r = a.open.start(1, Config::default(), 0)?;
     let hint = r.prepared.file.index.sampling;
     let clock = SystemTime::now().duration_since(UNIX_EPOCH);
     let mut params = Params {
@@ -214,6 +214,8 @@ fn reply(
     let t0 = Instant::now();
     let mut first = None;
     let q = Request {
+        loose: Vec::new(),
+        shared: 0,
         prompt,
         params: p.clone(),
     };
@@ -329,13 +331,13 @@ pub fn bench(a: Bench) -> Result<()> {
         ..Config::default()
     };
     if let Some(t) = a.steps {
-        return soak(&mut a.open.start(a.parallel, config)?, t, a.seconds);
+        return soak(&mut a.open.start(a.parallel, config, 0)?, t, a.seconds);
     }
     let text = std::fs::read(&a.prompts).map_err(|e| Error::io(a.prompts.display(), e))?;
     let mut prompts: Vec<Value> = serde_json::from_slice(&text)
         .map_err(|e| Error::format(format!("{}: {e}", a.prompts.display())))?;
     prompts.truncate(a.count.unwrap_or(usize::MAX));
-    let mut r = a.open.start(a.parallel, config)?;
+    let mut r = a.open.start(a.parallel, config, 0)?;
     let params = Params {
         max_tokens: a.max_tokens,
         sampling: Sampling {
@@ -348,6 +350,8 @@ pub fn bench(a: Bench) -> Result<()> {
     let ask = |r: &Runtime, text: &Value, max_tokens: u32| -> Result<Request> {
         let message = json!({"role": "user", "content": text});
         Ok(Request {
+            loose: Vec::new(),
+            shared: 0,
             prompt: encode(r, &[message], Some("low"))?.0,
             params: Params {
                 max_tokens,

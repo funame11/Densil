@@ -274,6 +274,15 @@ fn show(p: &Prepared) {
             mib(ram.states)
         );
     }
+    if ram.kv > 0 {
+        say!(
+            "  KV cache moved out of VRAM: up to {} ({} global and {} local blocks)",
+            "  VRAM からあふれた KV {} まで(グローバル {}、ローカル {} ブロック)",
+            mib(ram.kv),
+            plan.saved_blocks[0],
+            plan.saved_blocks[1]
+        );
+    }
     say!(
         "  input embeddings and candidate table {}",
         "  入力の埋め込みと候補選択表 {}",

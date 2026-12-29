@@ -143,6 +143,8 @@ fn main() -> Result<()> {
             },
         };
         all.push(Request {
+            loose: Vec::new(),
+            shared: 0,
             prompt: encode(&r, None, &p["text"])?,
             params: Params {
                 max_tokens: n,
@@ -193,6 +195,8 @@ fn main() -> Result<()> {
     let mut shared = Vec::new();
     for (p, q) in prompts.iter().zip(&all).take(4) {
         shared.push(Request {
+            loose: Vec::new(),
+            shared: 0,
             prompt: encode(&r, Some(&system), &p["text"])?,
             params: Params {
                 max_tokens: 16,

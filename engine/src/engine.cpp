@@ -178,6 +178,7 @@ Engine::Engine(const densil_config& c)
     if (l.place == DENSIL_PLACE_STREAMED) ring_bytes_ = std::max(ring_bytes_, l.ffn.bytes());
     if (l.attn_place == DENSIL_PLACE_STREAMED) ring_bytes_ = std::max(ring_bytes_, l.attn.bytes());
   }
+  saved_kv_[0].resize(c.saved_global_blocks), saved_kv_[1].resize(c.saved_local_blocks);
   if (global_.layers) gpu_.reserve_kv(global_);
   if (local_.layers) gpu_.reserve_kv(local_);
   if (states_.layers) {
@@ -787,18 +788,51 @@ void Engine::kv_copy(const uint32_t* gp, uint32_t ng, const uint32_t* lp, uint32
   std::lock_guard g(m_);
   check_idle();
   if ((ng && !gp) || (nl && !lp)) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
-  for (uint32_t i = 0; i < 2 * ng; ++i)
-    if (gp[i] >= c_.global_blocks) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
-  for (uint32_t i = 0; i < 2 * nl; ++i)
-    if (lp[i] >= c_.local_blocks) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
-  const auto copy = [&](const uint32_t* p, uint32_t n, const KvPool& main, bool draft) {
+  const auto check = [](const uint32_t* p, uint32_t n, size_t vram, size_t ram) {
+    for (uint32_t i = 0; i < n; ++i)
+      if (std::max(p[2 * i], p[2 * i + 1]) >= vram + ram || std::min(p[2 * i], p[2 * i + 1]) >= vram) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
+  };
+  check(gp, ng, c_.global_blocks, saved_kv_[0].size()), check(lp, nl, c_.local_blocks, saved_kv_[1].size());
+  const auto copy = [&](const uint32_t* p, uint32_t n, const KvPool& main, bool draft, int part) {
+    const uint32_t vram = uint32_t(main.blocks);
+    const size_t own = main.block_bytes();
+    if (!saved_block_bytes(part)) return;
+    const auto ram = [&](uint32_t b) { return saved_block(part, b - vram).data(); };
     for (uint32_t i = 0; i < n; ++i) {
-      gpu_.kv_copy(main, p[2 * i], p[2 * i + 1]);
-      if (draft) gpu_.kv_copy(draft_kv_, p[2 * i], p[2 * i + 1]);
+      const uint32_t from = p[2 * i], to = p[2 * i + 1];
+      if (from >= vram) {
+        const uint8_t* m = ram(from);
+        gpu_.kv_load(main, m, to);
+        if (draft) gpu_.kv_load(draft_kv_, m + own, to);
+      } else if (to >= vram) {
+        uint8_t* m = ram(to);
+        gpu_.kv_save(main, from, m);
+        if (draft) gpu_.kv_save(draft_kv_, from, m + own);
+      } else {
+        gpu_.kv_copy(main, from, to);
+        if (draft) gpu_.kv_copy(draft_kv_, from, to);
+      }
     }
   };
-  copy(gp, ng, global_, draft_kv_.q8), copy(lp, nl, local_, !draft_kv_.q8);  // ドラフターの KV は、形式が同じ層のブロックに合わせる
+  // ドラフターの KV は、形式が同じ層のブロックに合わせる
+  copy(gp, ng, global_, draft_kv_.q8, 0), copy(lp, nl, local_, !draft_kv_.q8, 1);
   gpu_.flush();
+}
+size_t Engine::saved_block_bytes(int part) const { return (part ? local_ : global_).block_bytes() + (draft_kv_.q8 == !part ? draft_kv_.block_bytes() : 0); }
+HostMem& Engine::saved_block(int part, uint32_t i) {
+  HostMem& m = saved_kv_[part][i];
+  if (!m.size()) m = HostMem(saved_block_bytes(part)), ram_used_ += m.size();
+  return m;
+}
+void Engine::saved_data(uint32_t part, uint32_t id, void** data, uint64_t* bytes) {
+  std::lock_guard g(m_);
+  check_idle();
+  const uint32_t vram = part == 0 ? c_.global_blocks : part == 1 ? c_.local_blocks : c_.states;
+  const size_t ram = part < 2 ? saved_kv_[part].size() : saved_.size();
+  if (!data || !bytes || part > 2 || id < vram || id - vram >= ram) fail(DENSIL_INVALID, tr("data kept in RAM", "RAM に残したデータ"));
+  gpu_.sync();  // 写している途中のことがある
+  *bytes = part < 2 ? saved_block_bytes(int(part)) : states_.slot_bytes();
+  *data = !*bytes ? nullptr : part < 2 ? saved_block(int(part), id - vram).data() : state_at(id);
 }
 
 uint8_t* Engine::state_at(uint32_t i) {

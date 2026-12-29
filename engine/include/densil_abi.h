@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 11u
+#define DENSIL_ABI_VERSION 12u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -177,6 +177,7 @@ typedef struct densil_config {
   // window が 0 の層の、KV のヘッド数とヘッドの次元。0 なら n_kv_head と head_dim と同じ
   uint32_t global_kv_heads, global_head_dim;
   uint32_t max_read;      // densil_read_submit で 1 度に読むトークン数の上限。0 なら使わない
+  uint32_t saved_global_blocks, saved_local_blocks;  // KV のブロックを RAM に置く数。使い始めるまで確保しない
   uint32_t reserved;
 } densil_config;
 
@@ -288,7 +289,7 @@ typedef struct densil_layer_time {
 
 static_assert(sizeof(densil_layer) == 28, "densil_layer");
 static_assert(sizeof(densil_draft_config) == 80, "densil_draft_config");
-static_assert(sizeof(densil_config) == 200, "densil_config");
+static_assert(sizeof(densil_config) == 208, "densil_config");
 static_assert(sizeof(densil_tensor) == 40, "densil_tensor");
 static_assert(sizeof(densil_seq) == 32, "densil_seq");
 static_assert(sizeof(densil_token) == 12, "densil_token");
@@ -339,12 +340,20 @@ DENSIL_API densil_status densil_step_commit(densil_engine* e, uint64_t ticket, c
 // depth(NULL 可)には、求めた位置の数を返す。その先の ids と scores は書かない。
 DENSIL_API densil_status densil_draft_run(densil_engine* e, const densil_draft* d, uint32_t n, uint32_t* ids, float* scores, uint32_t* depth);
 
-// KV のブロックを写す。pairs は (元, 先) の組の列。
+// KV のブロックを写す。pairs は (元, 先) の組の列。番号は、VRAM の global_blocks(local_blocks)個、RAM の
+// saved_global_blocks(saved_local_blocks)個の順。元と先の少なくとも一方は VRAM のブロックにする。
+// 計算に使えるのは、VRAM のブロックだけ。
 DENSIL_API densil_status densil_kv_copy(densil_engine* e, const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
 
 // 線形 Attention の状態を写す。pairs は (元, 先) の組の列。番号は、VRAM の states 個、RAM の saved_states 個の順。
 // 元が DENSIL_NONE なら、先を系列の初めの状態にする。
 DENSIL_API densil_status densil_state_copy(densil_engine* e, const uint32_t* pairs, uint32_t n);
+
+// RAM に置いたブロックか状態の、中身の場所と大きさ。読み書きしてよい。ファイルに残して、後で戻すのに使う。
+// part は 0 がグローバル層、1 がローカル層、2 が線形 Attention の状態。番号は、写すときと同じ(RAM の分だけ)。
+// 場所は、エンジンを捨てるまで変わらない。中身の並びは、同じモデル、同じドラフター、同じ版の間でだけ同じ。
+// そのモデルにない部分では、大きさが 0 になる。
+DENSIL_API densil_status densil_saved_data(densil_engine* e, uint32_t part, uint32_t id, void** data, uint64_t* bytes);
 
 // FFN の担当を変える。常駐以外へは、copies に含めた場所にだけ移せる。
 DENSIL_API densil_status densil_engine_set_places(densil_engine* e, const uint32_t* places, uint32_t n);

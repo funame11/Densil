@@ -57,6 +57,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut ids = r.tokenizer.encode(&chat.render(&m, None, &extra)?)?;
         let start = ids.len();
         r.sched.submit(Request {
+            loose: Vec::new(),
+            shared: 0,
             prompt: ids.clone(),
             params: Params {
                 max_tokens: n.parse()?,

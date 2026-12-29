@@ -2,8 +2,8 @@
 
 use crate::ffi::{self, Api};
 use crate::{
-    Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, NONE, Output, Read,
-    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_read, check_states,
+    Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, NONE, Output, Part,
+    Read, SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_read, check_states,
 };
 use densil_core::lang::{self, Lang};
 use densil_core::{
@@ -48,6 +48,8 @@ pub struct NativeConfig {
     /// 線形 Attention の状態を、VRAM と RAM に置く数。線形 Attention のないモデルでは使わない。
     pub states: u32,
     pub saved_states: u32,
+    /// KV のブロックを RAM に置く数(グローバル、ローカル)。
+    pub saved_blocks: [u32; 2],
 }
 
 /// 起動後に分かる値。
@@ -416,6 +418,8 @@ impl Native {
             global_kv_heads: m.global.map_or(0, |g| g.kv),
             global_head_dim: m.global.map_or(0, |g| g.dim),
             max_read: c.max_read,
+            saved_global_blocks: c.saved_blocks[0],
+            saved_local_blocks: c.saved_blocks[1],
             reserved: 0,
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
@@ -428,6 +432,7 @@ impl Native {
             max_seqs: c.max_seqs,
             global_blocks: c.global_blocks,
             local_blocks: c.local_blocks,
+            saved_blocks: c.saved_blocks,
             window: windows.chain(d.map(|d| d.window)).max().unwrap_or(0),
             states,
             saved_states,
@@ -732,6 +737,17 @@ impl Backend for Native {
         let p = pairs.as_flattened();
         // SAFETY: 組の数だけの大きさがある。
         self.ok(unsafe { (self.h.api.state_copy)(self.h.e, p.as_ptr(), pairs.len() as u32) })
+    }
+
+    fn saved(&mut self, part: Part, id: u32) -> Result<&mut [u8]> {
+        let (mut p, mut n) = (std::ptr::null_mut(), 0);
+        // SAFETY: 番号はエンジンが確かめる。
+        self.ok(unsafe { (self.h.api.saved_data)(self.h.e, part as u32, id, &mut p, &mut n) })?;
+        if n == 0 {
+            return Ok(&mut []);
+        }
+        // SAFETY: エンジンを捨てるまで有効な場所。借りている間は、ほかの呼び出しで書き換わらない。
+        Ok(unsafe { std::slice::from_raw_parts_mut(p.cast(), n as usize) })
     }
 
     fn set_places(&mut self, places: &[u32]) -> Result<()> {

@@ -256,6 +256,8 @@ mod tests {
             kv: 200_000_000,
             work: 60_000_000,
             state: 0,
+            block: [0; 2],
+            blocks: [0; 2],
         };
         let b = Budget {
             vram: 7_300_000_000,

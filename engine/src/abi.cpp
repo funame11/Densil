@@ -77,6 +77,9 @@ densil_status densil_kv_copy(densil_engine* e, const uint32_t* g, uint32_t ng, c
 densil_status densil_state_copy(densil_engine* e, const uint32_t* pairs, uint32_t n) {
   return guard([&] { ref(e).state_copy(pairs, n); });
 }
+densil_status densil_saved_data(densil_engine* e, uint32_t part, uint32_t id, void** data, uint64_t* bytes) {
+  return guard([&] { ref(e).saved_data(part, id, data, bytes); });
+}
 densil_status densil_engine_set_places(densil_engine* e, const uint32_t* places, uint32_t n) {
   return guard([&] { ref(e).set_places(places, n); });
 }

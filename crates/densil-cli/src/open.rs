@@ -91,6 +91,7 @@ impl Settings {
             }),
             small: self.draft_model.clone(),
             adapt: !self.fixed,
+            disk: 0,
         }
     }
 }
@@ -118,8 +119,10 @@ impl Open {
         Ok((2..=4).rev().find(fits).unwrap_or(1))
     }
 
-    pub fn start(&self, parallel: u32, c: Config) -> Result<Runtime> {
-        let p = self.prepare(parallel)?;
+    /// `disk` は、終わった会話をファイルに残すのに使うバイト数。
+    pub fn start(&self, parallel: u32, c: Config, disk: u64) -> Result<Runtime> {
+        let mut p = self.prepare(parallel)?;
+        p.keep_on_disk(disk);
         for n in &p.plan.notes {
             eprintln!("{}", tr!("Note: {n}", "注意: {n}"));
         }

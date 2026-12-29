@@ -20,6 +20,7 @@ fn limits(context: u32, blocks: u32) -> Limits {
         window: 300,
         states: 0,
         saved_states: 0,
+        saved_blocks: [0; 2],
         draft: Some(DraftLimits {
             depth: 15,
             top_k: 4,
@@ -120,6 +121,8 @@ impl World {
 
 fn request(prompt: Vec<u32>, max_tokens: u32) -> Request {
     Request {
+        loose: Vec::new(),
+        shared: 0,
         prompt,
         params: Params {
             max_tokens,
@@ -498,6 +501,23 @@ fn cancelling_stops_reading_the_rest() {
     assert_eq!(w.s.kv_used(), (0, 0));
 }
 
+/// 読んでいる途中でやめても、読み終えた分は次に使い回す。
+#[test]
+fn cancelled_reading_continues_where_it_stopped() {
+    let mut w = World::new(1, Speculation::Auto);
+    let prompt = long_prompt(1, 2000);
+    let id = w.s.submit(request(prompt.clone(), 10)).unwrap();
+    w.step();
+    w.step();
+    w.b.interrupter().interrupt();
+    w.s.canceller().cancel(id);
+    w.step();
+    assert_eq!(w.done[&id].stop, Stop::Cancelled);
+    let id = w.s.submit(request(prompt, 10)).unwrap();
+    w.finish();
+    assert_eq!(w.done[&id].reused, 512);
+}
+
 #[test]
 fn a_shared_system_prompt_is_computed_once() {
     let mut w = World::new(4, Speculation::Off);
@@ -522,6 +542,35 @@ fn a_shared_system_prompt_is_computed_once() {
     let id = w.s.submit(request(p, 1)).unwrap();
     w.finish();
     assert_eq!(w.done[&id].reused, 1023);
+}
+
+/// 先へ進んだ会話からも、新しい会話が、同じシステムプロンプトを使い回す。
+#[test]
+fn a_new_conversation_starts_after_the_shared_part() {
+    let l = Limits {
+        saved_blocks: [48; 2],
+        ..limits(4096, 16)
+    };
+    for l in [l, linear(l, 4)] {
+        let c = Config {
+            speculation: Speculation::Off,
+            ..Config::default()
+        };
+        let mut w = World::with(l, c, hashed);
+        let mut talk = |own: u32, shared: usize| {
+            let mut prompt: Vec<u32> = (0..1500).map(|i| i % 97).collect();
+            prompt.extend([200 + own; 1200]);
+            let r = Request {
+                shared,
+                ..request(prompt, 4)
+            };
+            let id = w.s.submit(r).unwrap();
+            w.finish();
+            w.done[&id].reused
+        };
+        assert_eq!(talk(0, 1500), 0);
+        assert_eq!(talk(1, 1500), 1500);
+    }
 }
 
 /// 線形 Attention の状態も、同じ書き出しと、会話の続きで使い回す。

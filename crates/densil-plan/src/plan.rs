@@ -85,6 +85,8 @@ pub struct Plan {
     pub pinned_pool: u64,
     /// 書き出しを使い回すために、RAM に残す線形 Attention の状態の数。
     pub saved_states: u32,
+    /// VRAM からあふれた KV を移すために、RAM に置くブロックの数(グローバル、ローカル)。
+    pub saved_blocks: [u32; 2],
     pub draft: bool,
     pub vram: VramUse,
     pub ram: RamUse,
@@ -121,11 +123,13 @@ pub struct RamUse {
     pub spare: u64,
     /// 線形 Attention の、残しておく状態。
     pub states: u64,
+    /// VRAM からあふれた KV。使い始めるまで確保しない。
+    pub kv: u64,
 }
 
 impl RamUse {
     pub fn total(&self) -> u64 {
-        self.embedding + self.pinned + self.shared + self.attn + self.spare + self.states
+        self.embedding + self.pinned + self.shared + self.attn + self.spare + self.states + self.kv
     }
 }
 
@@ -231,6 +235,8 @@ const HEAT: f64 = 0.01;
 const SPARE_STREAMS: usize = 12;
 /// RAM に残す、線形 Attention の状態の数の上限。会話ごとに 2 つほど使う。
 const SAVED_STATES: u64 = 8;
+/// VRAM からあふれた KV を移すために使う RAM の上限。
+const SAVED_KV: u64 = 2 << 30;
 
 /// 計画を立てる。ドラフターが入らなければ外して計算し直す。
 ///
@@ -325,6 +331,7 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             backed: false,
             pinned_pool: 0,
             saved_states: 0,
+            saved_blocks: [0; 2],
             draft: r.draft,
             vram: VramUse {
                 kv_and_work,
@@ -452,7 +459,27 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     if r.streamed.is_none() {
         spare(&mut best, s, r);
     }
+    save_blocks(&mut best, s);
     Ok(best)
+}
+
+/// 残った RAM の半分までを、VRAM からあふれた KV のために使う。
+fn save_blocks(p: &mut Plan, s: &Sizes) {
+    let left = ((p.budget.ram - p.ram.total()) / 2).min(SAVED_KV);
+    let sum = |n: [u32; 2]| (0..2).map(|k| u64::from(n[k]) * s.block[k]).sum::<u64>();
+    let want = sum(s.blocks);
+    let mut n = s.blocks;
+    if want > left {
+        for (n, _) in n.iter_mut().zip(s.block).filter(|(_, size)| *size > 0) {
+            *n = (u128::from(*n) * u128::from(left) / u128::from(want)) as u32;
+        }
+        // 続きを計算するのに要る分を何度か置けなければ、役に立たない
+        if s.block[1] > 0 && n[1] < s.blocks[1] / 4 {
+            n = [0; 2];
+        }
+    }
+    p.saved_blocks = n;
+    p.ram.kv = sum(n);
 }
 
 /// 担当を少しずつ変えて、速い配置を探す(焼きなまし)。
@@ -662,6 +689,8 @@ mod tests {
             kv: 200_000_000,
             work: 60_000_000,
             state: 0,
+            block: [0; 2],
+            blocks: [0; 2],
         }
     }
 
@@ -767,6 +796,8 @@ mod tests {
             kv: 274_825_216,
             work: 354_991_104,
             state: 153_944_064,
+            block: [0; 2],
+            blocks: [0; 2],
         }
     }
 
@@ -893,7 +924,7 @@ mod tests {
         #[test]
         fn never_exceeds_the_budget(
             vram in 0u64..24_000, ram in 0u64..32_000, ffn in prop::collection::vec((1u64..400, 100u64..300, any::<bool>()), 1..80), same_size: bool, attn in 1u64..100,
-            head in 0u64..900, draft in 0u64..2000, kv in 0u64..2000, state in 0u64..400, uneven in 0u64..20, use_draft: bool, streamed in prop::option::of(0u32..80), tokens in 1f64..64.0,
+            head in 0u64..900, draft in 0u64..2000, kv in 0u64..2000, state in 0u64..400, block in prop::array::uniform2(0u64..30), blocks in prop::array::uniform2(0u32..300), uneven in 0u64..20, use_draft: bool, streamed in prop::option::of(0u32..80), tokens in 1f64..64.0,
         ) {
             const M: u64 = 1 << 20;
             // 最大の層より小さい層があるモデル
@@ -901,7 +932,7 @@ mod tests {
             let ffn = ffn.iter().map(|x| if same_size { ffn[0] } else { *x });
             let ffn = ffn.map(|(native, ram, same)| Ffn { native: native * M, ram: native * M * if same { 100 } else { ram } / 100, same }).collect();
             let less = (u64::from(n) - 1) * (attn * M / 100 * uneven);
-            let s = Sizes { ffn, attn_layer: attn * M, attn_total: u64::from(n) * attn * M - less, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, state: state * M };
+            let s = Sizes { ffn, attn_layer: attn * M, attn_total: u64::from(n) * attn * M - less, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, state: state * M, block: block.map(|n| n * M), blocks };
             let b = budget(vram * M, ram * M);
             let r = Request { tokens, draft: use_draft, streamed, search: 200, ..Request::default() };
             let cal = Calibration::example();
@@ -927,6 +958,8 @@ mod tests {
                     prop_assert_eq!(p.vram.tier3, of(Place::Resident).map(|(f, _)| f.native).sum::<u64>());
                     prop_assert_eq!(p.ram.shared, of(Place::Ram).map(|(f, _)| f.ram).sum::<u64>());
                     prop_assert_eq!(p.ram.states, u64::from(p.saved_states) * s.state);
+                    prop_assert_eq!(p.ram.kv, (0..2).map(|k| u64::from(p.saved_blocks[k]) * s.block[k]).sum::<u64>());
+                    prop_assert!(p.ram.kv <= SAVED_KV);
                     if p.attn_in_ram() == 0 || uneven == 0 {
                         prop_assert_eq!(p.vram.tier2 + p.ram.attn, s.tier2());
                     } else {
