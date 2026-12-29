@@ -21,7 +21,7 @@ Densil を初めて入れる人、更新する人のための説明です。
 | ドライバ | CUDA 13 に対応するもの(580 以降) |
 | CPU | AVX2、FMA、F16C に対応するもの(2013 年ごろ以降のほとんどの製品) |
 | RAM | 32 GB |
-| ディスク | 用意するときに約 35 GB、その後はモデル 1 つにつき 8〜19 GB。SSD を勧めます |
+| ディスク | 用意するときに約 35 GB、その後はモデル 1 つにつき 8〜19 GB。API サーバーは、会話の保存にも 8 GB まで使います([説明](API.md#会話の計算の保存))。SSD を勧めます |
 
 CUDA Toolkit や Python は要りません。Intel の内蔵 GPU があれば、自動で使います。
 
@@ -125,8 +125,9 @@ Densil を終わらせてから、最初と同じコマンドをもう一度実�
 |---|---|
 | 本体 | `%LOCALAPPDATA%\Programs\Densil` |
 | モデル | `%LOCALAPPDATA%\densil\models`(手元の GGUF を指すファイルは、その中の `links`) |
+| API サーバーが残した会話(暗号化したもの) | `%LOCALAPPDATA%\densil\kv` |
 | 速さの測定の結果、言語の設定 | `%LOCALAPPDATA%\densil` |
 
 ## 削除
 
-上の 3 つのフォルダを消し、Windows の「環境変数を編集」で、PATH から `Programs\Densil` の行を消します。レジストリやサービスには、ほかに何も加えていません。
+上のフォルダを消し、Windows の「環境変数を編集」で、PATH から `Programs\Densil` の行を消します。レジストリやサービスには、ほかに何も加えていません。
