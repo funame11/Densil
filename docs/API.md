@@ -72,7 +72,7 @@ Reasoning is returned in `reasoning_content`, which OpenAI's API does not have. 
 | 503 | Too many requests are waiting (`--max-waiting`) |
 | 500 | The compute engine failed, or a similar internal error |
 
-If you close the connection, Densil stops working on that request and frees its KV cache.
+If you close the connection, Densil stops working on that request. The part already computed is kept, so sending the same input again continues from there.
 
 ## JSON and tool constraints
 
@@ -102,7 +102,7 @@ curl http://127.0.0.1:8080/metrics
 | `densil_rho` | Share of the weights read every step that is in VRAM |
 | `densil_tier_bytes{tier}`, `densil_ffn_layers{place}` | How VRAM is divided, and where each FFN layer runs |
 | `densil_tier3_hit_ratio` | Share of FFN work done by layers that stay in VRAM |
-| `densil_kv_blocks_used{kind}` | KV blocks in use, including those kept for reuse |
+| `densil_kv_blocks_used{kind}` | KV blocks in use in VRAM, including those kept for reuse |
 | `densil_pressure_level` | How far Densil has scaled back because memory is short (0–4) |
 
 ## Checking the server

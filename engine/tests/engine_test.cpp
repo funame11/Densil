@@ -239,7 +239,7 @@ struct Handle {
     const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS, DENSIL_DRAFT_DFLASH2, 0};
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
-    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu, c.max_read = 256;
+    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.saved_global_blocks = c.saved_local_blocks = 2, c.threads = 4, c.use_igpu = o.igpu, c.max_read = 256;
     c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP;
     c.features = DENSIL_MODEL_EMBED_NORM | DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM | DENSIL_MODEL_POST_NORM;
     c.vram_budget = o.vram, c.pinned_budget = o.pinned, c.layers = ls.data(), c.draft = o.draft ? &d : nullptr;
@@ -518,6 +518,32 @@ TEST(Engine, PrefixesAreSharedByCopyingOneBlock) {
   Seq fresh;
   h.run(fresh, b, {16});
   EXPECT_TRUE(h.draft({fresh}, {5}) == one) << "ドラフターの KV も写す";
+}
+
+// RAM へ移したブロックは、別の場所へ戻しても、元と同じ結果になる。
+TEST(Engine, BlocksComeBackFromRam) {
+  Handle h("GSRG", {.draft = true});
+  const auto a = text(500, 1), b = text(700, 2);
+  Seq q, other;
+  h.run(q, a, {16});
+  const auto want = h.draft({q}, {5});
+  Seq whole;
+  h.run(whole, a, {16});
+  const auto more = h.run(whole, text(520, 1), {4});
+  const uint32_t n = Handle::BLOCKS, g[] = {q.g[0], n + 1, q.g[1], n}, l[] = {q.l[0], n, q.l[1], n + 1};
+  Handle::ok(densil_kv_copy(h.e, g, 2, l, 2));
+  // 元の場所は、別の系列が使う
+  other.g = {q.g[0], q.g[1], whole.g[0]}, other.l = {q.l[0], q.l[1], whole.l[0]};
+  h.run(other, b, {16});
+  q.g = {whole.g[0], q.g[0]}, q.l = {q.l[1], whole.l[1]};
+  const uint32_t gb[] = {n + 1, q.g[0], n, q.g[1]}, lb[] = {n, q.l[0], n + 1, q.l[1]};
+  Handle::ok(densil_kv_copy(h.e, gb, 2, lb, 2));
+  EXPECT_TRUE(h.draft({q}, {5}) == want) << "ドラフターの KV も戻る";
+  EXPECT_TRUE(equal(h.run(q, text(520, 1), {4}), more));
+  for (const auto& bad : {std::array{n, n + 1}, std::array{0u, n + 2}, std::array{n + 2, 0u}}) {
+    EXPECT_EQ(densil_kv_copy(h.e, bad.data(), 1, nullptr, 0), DENSIL_INVALID);
+    EXPECT_EQ(densil_kv_copy(h.e, nullptr, 0, bad.data(), 1), DENSIL_INVALID);
+  }
 }
 
 TEST(Engine, PrefillWithoutOutputs) {

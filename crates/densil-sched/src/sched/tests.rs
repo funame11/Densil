@@ -20,6 +20,7 @@ fn limits(context: u32, blocks: u32) -> Limits {
         window: 300,
         states: 0,
         saved_states: 0,
+        saved_blocks: [0; 2],
         draft: Some(DraftLimits {
             depth: 15,
             top_k: 4,
@@ -496,6 +497,23 @@ fn cancelling_stops_reading_the_rest() {
     assert_eq!(w.b.reads, [256], "続きは読まない");
     w.s.forget();
     assert_eq!(w.s.kv_used(), (0, 0));
+}
+
+/// 読んでいる途中でやめても、読み終えた分は次に使い回す。
+#[test]
+fn cancelled_reading_continues_where_it_stopped() {
+    let mut w = World::new(1, Speculation::Auto);
+    let prompt = long_prompt(1, 2000);
+    let id = w.s.submit(request(prompt.clone(), 10)).unwrap();
+    w.step();
+    w.step();
+    w.b.interrupter().interrupt();
+    w.s.canceller().cancel(id);
+    w.step();
+    assert_eq!(w.done[&id].stop, Stop::Cancelled);
+    let id = w.s.submit(request(prompt, 10)).unwrap();
+    w.finish();
+    assert_eq!(w.done[&id].reused, 512);
 }
 
 #[test]

@@ -119,6 +119,8 @@ pub struct Limits {
     pub max_seqs: u32,
     pub global_blocks: u32,
     pub local_blocks: u32,
+    /// KV のブロックを RAM に置く数(グローバル、ローカル)。番号は、VRAM の分に続く。計算に使えるのは VRAM の分だけ。
+    pub saved_blocks: [u32; 2],
     /// ローカル層(ドラフターを含む)が見る範囲。0 ならローカル層がない。
     pub window: u32,
     /// 線形 Attention の状態を、VRAM に置く数。0 なら線形 Attention がない。
@@ -159,7 +161,7 @@ pub trait Backend {
     /// 1 ステップに 1 度だけ、次の投入の前に呼ぶ。
     fn commit(&mut self, ticket: Ticket, commits: &[Commit]) -> Result<()>;
     fn draft(&mut self, drafts: &[Draft]) -> Result<Vec<Lattice>>;
-    /// (元, 先) のブロックを写す。
+    /// (元, 先) のブロックを写す。少なくとも一方は VRAM のもの。
     fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()>;
     /// (元, 先) の順に、線形 Attention の状態を写す。元が [`NONE`] なら、先を系列の初めの状態にする。
     fn copy_states(&mut self, pairs: &[[u32; 2]]) -> Result<()>;

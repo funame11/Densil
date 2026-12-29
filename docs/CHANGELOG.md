@@ -2,6 +2,14 @@
 
 # Changelog
 
+## Unreleased
+
+- **Long conversations are no longer read again after an interruption.** The KV cache that does not fit in VRAM now moves to RAM instead of being discarded. With Muse Glimmer 1.5 30B, a 4,600-token conversation interrupted by a short request continues in 1.2 seconds instead of 10; the longer the conversation, the larger the difference. Speed, VRAM use and replies do not change. It uses up to 2 GiB of free RAM.
+- **Input that changes partway is reused up to near the change,** for example when a client drops the reasoning from earlier replies or changes the reasoning effort. Models with a sliding window (Muse Glimmer, Gemma 4) or with DFlash-2 used to start over in most of these cases. Models without one started over when the change was in an earlier block of 256 tokens.
+- Cancelled requests keep what they have computed.
+- Fixed an error when continuing a conversation that nearly fills the context.
+- For developers: the engine ABI is now 12.
+
 ## 0.2.1 (2026-12-28)
 
 Long inputs are read much faster, and models start sooner. Models prepared with 0.2.0 keep working.

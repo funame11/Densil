@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for v in r.engine.wait(ticket)?.logits {
                 out.write_all(&v.to_le_bytes())?;
             }
-            kv.grow(&mut track, at + chunk.len())?;
+            kv.grow(&mut track, at + chunk.len(), &mut r.engine)?;
             let all: Vec<u32> = (0..chunk.len() as u32).collect();
             let commit = Commit {
                 seq: track.view(),

@@ -159,7 +159,7 @@ impl Small {
         let (ticket, r) = self.run(&at, &tokens, &ends)?;
         for &(i, new) in parts {
             let t = &mut self.tracks[i].1;
-            self.kv.grow(t, t.len() + new.len())?;
+            self.kv.grow(t, t.len() + new.len(), &mut *self.b)?;
         }
         let commits: Vec<_> = at
             .iter()

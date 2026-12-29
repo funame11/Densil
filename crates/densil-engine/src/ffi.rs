@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -122,6 +122,9 @@ pub struct Config {
     pub global_head_dim: u32,
     /// まとめて読むトークン数の上限。0 なら使わない。
     pub max_read: u32,
+    /// KV のブロックを RAM に置く数。
+    pub saved_global_blocks: u32,
+    pub saved_local_blocks: u32,
     pub reserved: u32,
 }
 

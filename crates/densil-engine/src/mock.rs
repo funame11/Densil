@@ -88,8 +88,8 @@ impl MockBackend {
             limits,
             model,
             clock,
-            global: blocks(limits.global_blocks),
-            local: blocks(limits.local_blocks),
+            global: blocks(limits.global_blocks + limits.saved_blocks[0]),
+            local: blocks(limits.local_blocks + limits.saved_blocks[1]),
             states: match limits.states {
                 0 => Vec::new(),
                 n => vec![None; (n + limits.saved_states) as usize],
@@ -131,7 +131,9 @@ impl MockBackend {
             .map(|p| {
                 let (b, at) = ((p / KV_BLOCK) as usize, (p % KV_BLOCK) as usize);
                 let g = self.global[s.global[b] as usize][at];
-                let same = b < first || self.local[s.local[b] as usize][at] == g;
+                let same = b < first
+                    || self.limits.window == 0
+                    || self.local[s.local[b] as usize][at] == g;
                 match g {
                     Some((q, t)) if q == p && same => Ok(t),
                     _ => Err(Error::Engine(tr!(
@@ -449,9 +451,13 @@ impl Backend for MockBackend {
     }
 
     fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()> {
-        for (pool, pairs) in [(&mut self.global, global), (&mut self.local, local)] {
+        let l = self.limits;
+        for (pool, pairs, vram) in [
+            (&mut self.global, global, l.global_blocks),
+            (&mut self.local, local, l.local_blocks),
+        ] {
             for &[from, to] in pairs {
-                if from.max(to) as usize >= pool.len() {
+                if from.max(to) as usize >= pool.len() || from.min(to) >= vram {
                     return Err(Error::invalid(pick(
                         "number of the block to copy",
                         "写すブロックの番号",
@@ -505,6 +511,7 @@ mod tests {
         window: 100,
         states: 0,
         saved_states: 0,
+        saved_blocks: [0; 2],
         draft: Some(DraftLimits {
             depth: 5,
             top_k: 3,

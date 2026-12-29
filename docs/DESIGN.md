@@ -273,7 +273,7 @@ Long inputs are also cut into pieces that share steps. The cost model chooses th
   - Weights and KV entries are read once for many tokens: 64 in matrix products, up to 2 in attention.
   - The FFN is split into sizes that fill the number of blocks the GPU runs at once.
   - The first FFN weights are sent before the input is prepared, so the GPU does not wait for them.
-- Attention runs on 64 tokens or fewer at a time and writes to the KV cache and the linear attention states as it goes. Only input that is already fixed is read, so nothing needs to be rolled back. Stopping midway corrupts them, so the request goes back to the front of the queue and is read again.
+- Attention runs on 64 tokens or fewer at a time and writes to the KV cache and the linear attention states as it goes. Only input that is already fixed is read, so nothing needs to be rolled back. Stopping midway leaves the KV cache valid up to where that read began, and later reading continues from there. Linear attention states are lost, so those models start over.
 - The result matches computing in steps, bit for bit. Where steps are expected to be faster, as for short inputs, they are used instead. The estimate is corrected by measurement, as for steps.
 
 While a request is generating, input still shares its steps, to keep the gap between its tokens under 600 ms.
@@ -283,7 +283,10 @@ While a request is generating, input still shares its steps, to keep the gap bet
 - All layers use blocks of 256 positions. The 13 global layers use Q8, the 39 local layers f16.
 - Local layers release blocks that fall outside the last 2,048 tokens. The first design was a circular buffer; blocks were chosen so that sharing and batching could work the same way for every layer.
 - A step does not write to the KV cache; only accepted tokens are written afterwards. Rejected candidates need no rollback.
-- Full blocks are shared with reference counts, and partly filled blocks are copied. Finished conversations stay for reuse until space runs out.
+- Full blocks are shared with reference counts, and partly filled blocks are copied. Finished and cancelled conversations stay for reuse until space runs out.
+- **Blocks that do not fit in VRAM move to RAM.** With one request at a time, VRAM holds the local-layer blocks of a single sequence, so even a short request in between used to discard the whole conversation. Now the least recently used blocks are copied to RAM and copied back when needed. The copies are exact, so replies do not change. On the reference PC, one local block of Muse Glimmer (15 MiB, 256 positions) takes about 1.5 ms each way; reading 256 tokens again takes about 600 ms. The VRAM layout is the same as before.
+- Up to half of the RAM left over by the plan is used, and 2 GiB at most. It is allocated block by block, on first use. When it fills up, the least recently used conversations are dropped. Conversations shorter than 1,024 tokens are dropped instead of moved.
+- **Resume points.** Local layers release old blocks, so a sequence that has moved on cannot be reused from the middle. Blocks needed to resume are therefore kept at the lengths where the next input is likely to differ: just before the end of the prompt (clients often drop the reasoning from earlier replies), where the input split from an earlier one, and at regular intervals (8,192 tokens for a context of 65,536). When RAM runs short, points inside a conversation are thinned out, more coarsely the farther they are from its end.
 - A request starts only when all the blocks it needs to finish can be reserved, so it never runs out partway.
 
 ### 6.7 Constrained output

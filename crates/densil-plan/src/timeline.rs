@@ -128,6 +128,8 @@ mod tests {
             kv: 0,
             work: 0,
             state: 0,
+            block: [0; 2],
+            blocks: [0; 2],
         }
     }
 

@@ -58,8 +58,7 @@ impl Shape {
             n => n.max(context),
         };
         let global_blocks = tokens.div_ceil(KV_BLOCK).max(sequences);
-        let window = c.layers.iter().filter_map(|l| l.window);
-        let window = window.chain(draft.map(|d| d.window)).max().unwrap_or(0);
+        let window = window(c, draft);
         // 1 つの系列が、MAX_READ トークンを計算する間に使うブロックは、端数の 1 つを含めてこの数まで
         let each = (window.div_ceil(KV_BLOCK) + MAX_READ.div_ceil(KV_BLOCK) + 1)
             .min(context.div_ceil(KV_BLOCK));
@@ -120,6 +119,10 @@ pub struct Sizes {
     pub work: u64,
     /// 線形 Attention の、系列 1 つの全層の状態。
     pub state: u64,
+    /// KV のブロック 1 つの、ドラフターの分も含む全層の大きさ(グローバル、ローカル)。
+    pub block: [u64; 2],
+    /// RAM に移しておきたいブロックの数。
+    pub blocks: [u32; 2],
 }
 
 impl Sizes {
@@ -184,6 +187,8 @@ impl Sizes {
             kv: kv_bytes(c, shape),
             work: work_bytes(c, shape, sums, mtp),
             state: state_bytes(c),
+            block: block_bytes(c, draft.map(|d| &d.config)),
+            blocks: saved_blocks(c, draft.map(|d| &d.config), shape),
         }
     }
 
@@ -232,11 +237,53 @@ fn pool(layers: u64, heads: u32, blocks: u32, each: u64) -> u64 {
     2 * layers * u64::from(heads) * rows * each + 8 * PAGE
 }
 
-/// ローカル層は f16、グローバル層は 1 ベクトルごとに係数を持つ INT8。
-pub fn kv_bytes(c: &ModelConfig, s: Shape) -> u64 {
+/// グローバル層とローカル層の数。
+fn kinds(c: &ModelConfig) -> [u64; 2] {
     let local = c.layers.iter().filter(|l| l.window.is_some()).count() as u64;
     let linear = c.layers.iter().filter(|l| l.linear).count() as u64;
-    let global = c.layers.len() as u64 - local - linear;
+    [c.layers.len() as u64 - local - linear, local]
+}
+
+/// 全層の KV のブロック 1 つ。RAM へ移すときの大きさ。
+fn block_bytes(c: &ModelConfig, draft: Option<&DraftConfig>) -> [u64; 2] {
+    let one = |layers: u64, heads: u32, each: u64| {
+        2 * layers * u64::from(heads) * u64::from(KV_BLOCK) * each
+    };
+    let [global, local] = kinds(c);
+    let (l, g) = (c.heads(true), c.heads(false));
+    let mut n = [
+        one(global, g.kv, u64::from(g.dim) + 4),
+        one(local, l.kv, u64::from(l.dim) * 2),
+    ];
+    match draft {
+        Some(d) if d.kind == Drafter::Mtp => n[0] += one(1, d.n_kv_head, u64::from(d.head_dim) + 4),
+        Some(d) if d.kind != Drafter::Assistant => {
+            n[1] += one(d.n_layer.into(), d.n_kv_head, u64::from(d.head_dim) * 2);
+        }
+        _ => {}
+    }
+    n.map(|n| n.next_multiple_of(PAGE))
+}
+
+/// RAM に移しておきたいブロックの数。グローバル層は VRAM と同じ数、ローカル層は、続きを計算するのに要る数の
+/// 何回分か。1 つの長さから続けられるようにするには、その範囲のブロックがすべて要る。
+fn saved_blocks(c: &ModelConfig, draft: Option<&DraftConfig>, s: Shape) -> [u32; 2] {
+    let window = match window(c, draft) {
+        0 => return [s.global_blocks; 2],
+        n => n.div_ceil(KV_BLOCK) + 1,
+    };
+    [s.global_blocks, window * (8 + 4 * s.sequences)]
+}
+
+/// ローカル層とドラフターが見る範囲。どちらもなければ 0。
+fn window(c: &ModelConfig, draft: Option<&DraftConfig>) -> u32 {
+    let all = c.layers.iter().filter_map(|l| l.window);
+    all.chain(draft.map(|d| d.window)).max().unwrap_or(0)
+}
+
+/// ローカル層は f16、グローバル層は 1 ベクトルごとに係数を持つ INT8。
+pub fn kv_bytes(c: &ModelConfig, s: Shape) -> u64 {
+    let [global, local] = kinds(c);
     let (l, g) = (c.heads(true), c.heads(false));
     pool(local, l.kv, s.local_blocks, u64::from(l.dim) * 2)
         + pool(global, g.kv, s.global_blocks, u64::from(g.dim) + 4)

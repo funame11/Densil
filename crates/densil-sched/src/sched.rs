@@ -396,8 +396,8 @@ impl Scheduler {
         let done = match self.reading() {
             Some(parts) => {
                 let r = self.read(b, &parts, &mut events);
-                if r.is_err() {
-                    self.restart(&parts, b)?;
+                if let Err(e) = &r {
+                    self.restart(&parts, matches!(e, Error::Cancelled), b)?;
                 }
                 r
             }
@@ -428,19 +428,21 @@ impl Scheduler {
         self.times.prefers_read(n).then_some(parts)
     }
 
-    /// 読んでいる途中で終わったリクエストは、KV が壊れているので、待ち行列の先頭へ戻して初めからやり直す。
-    fn restart(&mut self, parts: &[Part], b: &mut dyn Backend) -> Result<()> {
+    /// 読んでいる途中で終わったリクエストは続けられないので、待ち行列の先頭へ戻してやり直す。やめただけなら
+    /// (`cancelled`)、それまでに読み終えた KV は残っているので、続きから読める。線形 Attention の状態は残らない。
+    fn restart(&mut self, parts: &[Part], cancelled: bool, b: &mut dyn Backend) -> Result<()> {
+        let keep = cancelled && !self.kv.linear();
         let mut at: Vec<_> = parts.iter().map(|p| p.at).collect();
         at.sort_unstable();
         for i in at.into_iter().rev() {
             let a = self.active.remove(i);
-            let job = self.close(a, false, b)?;
+            let job = self.close(a, keep, b)?;
             self.waiting.push_front(job);
         }
         Ok(())
     }
 
-    /// 取り消されたリクエストを終える。
+    /// 取り消されたリクエストを終える。計算した分は、次の入力のために残す。
     fn reap(&mut self, b: &mut dyn Backend, events: &mut Vec<Event>) -> Result<()> {
         let cancelled = {
             let mut l = self.shared.live();
@@ -466,7 +468,7 @@ impl Scheduler {
             if cancelled.contains(&self.active[i].job.id) {
                 let a = self.active.remove(i);
                 end(&a.job);
-                self.close(a, false, b)?;
+                self.close(a, true, b)?;
             }
         }
         Ok(())
@@ -883,7 +885,7 @@ impl Scheduler {
         let mut saves = Vec::new();
         for (p, path) in parts.iter().zip(&taken) {
             let t = &mut self.active[p.at].track;
-            self.kv.grow(t, t.len() + path.len())?;
+            self.kv.grow(t, t.len() + path.len(), b)?;
             saves.push(self.kv.save(t, path.len()));
         }
         let commits: Vec<_> = parts
@@ -926,7 +928,7 @@ impl Scheduler {
                 });
             }
             let t = &mut a.track;
-            self.kv.grow(t, t.len() + p.chain)?;
+            self.kv.grow(t, t.len() + p.chain, b)?;
             saves.push(self.kv.save(t, p.chain));
         }
         let commits: Vec<_> = parts

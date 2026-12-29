@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/ABI.md">日本語</a></sub>
 
-# C ABI v11
+# C ABI v12
 
 The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). The types and functions are declared in `engine/include/densil_abi.h`; this document sets the rules for using them.
 
@@ -82,6 +82,7 @@ The engine only holds the contents of blocks. It does not know which sequence us
 - Entry `i` of a sequence's table is the number of the block holding positions `256i` to `256i + 255`.
 - Positions entirely outside the local-layer window may be `DENSIL_NONE`. The window is the larger of the main model's `window` and the drafter's.
 - Several sequences may read the same block. The caller guarantees that a block being written is not shared.
+- Block numbers run through the `global_blocks` (`local_blocks`) in VRAM first, then the `saved_global_blocks` (`saved_local_blocks`) in RAM. `densil_kv_copy` moves the contents between them, together with the drafter's KV. At least one side of each pair must be in VRAM. RAM blocks are saved copies and cannot be used directly in computation; each one is allocated when it is first used.
 
 ## Linear attention state
 

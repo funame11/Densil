@@ -1082,6 +1082,25 @@ void Gpu::kv_copy(const KvPool& p, uint32_t from, uint32_t to) {
   copy(p.k, p.row()), copy(p.v, p.row());
   copy(reinterpret_cast<uint8_t*>(p.ks), 4), copy(reinterpret_cast<uint8_t*>(p.vs), 4);
 }
+// 1 つのブロックを、値の種類ごとに (VRAM での先頭, 層の間隔, 1 層分の大きさ, RAM での位置) に分ける
+template <class F>
+static void kv_parts(const KvPool& p, uint32_t block, F&& f) {
+  if (!p.layers) return;
+  size_t at = 0;
+  const auto part = [&](void* base, size_t row) {
+    const size_t n = p.block_rows() * row;
+    f(static_cast<uint8_t*>(base) + block * n, p.layer_rows() * row, n, at);
+    at += n * p.layers;
+  };
+  part(p.k, p.row()), part(p.v, p.row());
+  if (p.q8) part(p.ks, 4), part(p.vs, 4);
+}
+void Gpu::kv_save(const KvPool& p, uint32_t from, uint8_t* to) {
+  kv_parts(p, from, [&](uint8_t* v, size_t stride, size_t n, size_t at) { CK(cudaMemcpy2DAsync(to + at, n, v, stride, n, p.layers, cudaMemcpyDeviceToHost, d->s)); });
+}
+void Gpu::kv_load(const KvPool& p, const uint8_t* from, uint32_t to) {
+  kv_parts(p, to, [&](uint8_t* v, size_t stride, size_t n, size_t at) { CK(cudaMemcpy2DAsync(v, stride, from + at, n, n, p.layers, cudaMemcpyHostToDevice, d->s)); });
+}
 
 void Gpu::reserve_states(StatePool& p, int slots) {
   const size_t rows = size_t(p.layers) * MAX_BATCH;

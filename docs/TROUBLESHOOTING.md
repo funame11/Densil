@@ -58,7 +58,7 @@ Check these in order:
 To watch what is happening, run `densil top` in another window.
 
 **The first token takes a long time.**
-Densil reads input at about 50 tokens per second, so a long document can take minutes. When a later request starts with the same text, Densil reuses the part it has already read.
+On the PC used for the measurements, Densil reads about 400 tokens per second, so 50,000 tokens take about two minutes. When a later request starts with the same text, Densil reuses the part it has already read, even if other requests came in between. The KV cache that does not fit in VRAM is kept in RAM; `densil doctor` shows how much RAM it may use. If that line is missing, there is not enough free RAM, so close other apps.
 
 **Requests sent together run one after another.**
 Densil runs only as many at once as it can without losing speed, and the rest wait. For the built-in models on 8 GB of VRAM, that is 4. `densil serve <model.dnst> --parallel 8` raises the number, but each request gets slower. Densil decides whether to use a drafter based on that number.

@@ -3,23 +3,35 @@
 //! いっぱいになったブロックは複数の系列で共有し、書きかけのブロックは 1 つの系列だけが持つ。
 //! 終わった系列は、空きが足りなくなるまで残しておき、同じ書き出しの入力に使い回す。
 //!
+//! VRAM が足りなくなったら、終わった系列のブロックを、長く使っていないものから RAM へ移す。使うときに VRAM へ
+//! 戻すので、計算し直さずに済む。中身は写すだけなので、結果は変わらない。RAM も足りなくなったら捨てる。
+//!
+//! ローカル層のあるモデルでは、先へ進んだ系列を途中の長さから使うことができない。次の入力が分かれやすい長さでは、
+//! そこから続けるのに要るブロックを残しておく([`Kv::pin`])。
+//!
 //! 線形 Attention のあるモデルでは、系列ごとに大きさの決まった状態も持つ。状態は途中の長さに戻せないので、
 //! 使い回せるのは、残しておいた状態の長さちょうどまでになる。次に使われやすい長さを選んで RAM に残す。
 
 use densil_core::{Error, Result, pick};
 use densil_engine::{Backend, KV_BLOCK, Limits, NONE, Save, SeqView};
 
+/// VRAM の `vram` 個と、それに続く番号の、RAM の領域。
 #[derive(Debug)]
 struct Pool {
     refs: Vec<u32>,
+    vram: u32,
     free: Vec<u32>,
+    /// RAM の空き。
+    spare: Vec<u32>,
 }
 
 impl Pool {
-    fn new(n: u32) -> Self {
+    fn new(vram: u32, ram: u32) -> Self {
         Self {
-            refs: vec![0; n as usize],
-            free: (0..n).rev().collect(),
+            refs: vec![0; (vram + ram) as usize],
+            vram,
+            free: (0..vram).rev().collect(),
+            spare: (vram..vram + ram).rev().collect(),
         }
     }
     fn alloc(&mut self) -> Option<u32> {
@@ -37,10 +49,32 @@ impl Pool {
             let r = &mut self.refs[b as usize];
             *r = r.checked_sub(1).expect("block already freed");
             if *r == 0 {
-                self.free.push(b);
+                self.give(b);
             }
         }
     }
+    fn give(&mut self, b: u32) {
+        if b < self.vram {
+            self.free.push(b);
+        } else {
+            self.spare.push(b);
+        }
+    }
+    /// `from` の中身を `to` へ写した後に、参照も移す。`to` は空きから取り出したもの。
+    fn moved(&mut self, from: u32, to: u32) {
+        self.refs.swap(from as usize, to as usize);
+        self.give(from);
+    }
+    fn in_ram(&self, b: u32) -> bool {
+        b != NONE && b >= self.vram
+    }
+}
+
+/// ブロックの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Global,
+    Local,
 }
 
 /// 1 つの系列の、確定したトークンとブロックの表。
@@ -57,6 +91,10 @@ pub struct Track {
     stop: usize,
     /// 次の記録で残す、状態の長さと番号。
     saving: Option<(usize, u32)>,
+    /// 通るときに、そこから続けられるよう残す長さ。`true` は、ほかの入力と分かれた長さ。
+    pins: Vec<(usize, bool)>,
+    /// `pins` のほかに、この長さごとにも残す。0 なら残さない。
+    every: usize,
 }
 
 impl Default for Track {
@@ -69,6 +107,8 @@ impl Default for Track {
             marks: Vec::new(),
             stop: 0,
             saving: None,
+            pins: Vec::new(),
+            every: 0,
         }
     }
 }
@@ -91,11 +131,25 @@ impl Track {
             state: self.state,
         }
     }
+    fn table(&self, k: Kind) -> &Vec<u32> {
+        match k {
+            Kind::Global => &self.global,
+            Kind::Local => &self.local,
+        }
+    }
+    fn table_mut(&mut self, k: Kind) -> &mut Vec<u32> {
+        match k {
+            Kind::Global => &mut self.global,
+            Kind::Local => &mut self.local,
+        }
+    }
 }
 
 struct Cached {
     track: Track,
     used: u64,
+    /// ほかの入力と分かれた長さか。
+    split: bool,
 }
 
 pub struct Kv {
@@ -107,6 +161,8 @@ pub struct Kv {
     limits: Limits,
     cached: Vec<Cached>,
     clock: u64,
+    /// RAM を確保できなかったので、もう移さない。
+    full: bool,
 }
 
 /// 先頭から一致するトークンの数。
@@ -114,22 +170,43 @@ pub fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 
+/// ブロックを 1 つ写す。
+fn copy(b: &mut dyn Backend, k: Kind, from: u32, to: u32) -> Result<()> {
+    let pair = &[[from, to]][..];
+    match k {
+        Kind::Global => b.copy_blocks(pair, &[]),
+        Kind::Local => b.copy_blocks(&[], pair),
+    }
+}
+
 const BLOCK: usize = KV_BLOCK as usize;
 /// 状態を残す価値がある、計算し直さずに済む長さ。
 const WORTH: usize = 32;
 /// 入力の最後のこの数より前で、状態を残す。会話の続きでは、応答の始まりの印と思考の部分が書き換わるため。
 const TAIL: usize = 8;
+/// これより短い系列は、計算し直しても速いので、RAM へ移さずに捨てる。
+const SHORT: usize = 1024;
+/// 途中から続けられる長さを、コンテキスト長の間に残す数。
+const PINS: usize = 8;
 
 impl Kv {
     pub fn new(limits: Limits) -> Self {
         Self {
-            global: Pool::new(limits.global_blocks),
-            local: Pool::new(limits.local_blocks),
-            states: Pool::new(limits.states),
-            saved: Pool::new(limits.saved_states),
+            global: Pool::new(limits.global_blocks, limits.saved_blocks[0]),
+            local: Pool::new(limits.local_blocks, limits.saved_blocks[1]),
+            states: Pool::new(limits.states, 0),
+            saved: Pool::new(limits.saved_states, 0),
             limits,
             cached: Vec::new(),
             clock: 0,
+            full: false,
+        }
+    }
+
+    fn pool(&mut self, k: Kind) -> &mut Pool {
+        match k {
+            Kind::Global => &mut self.global,
+            Kind::Local => &mut self.local,
         }
     }
 
@@ -147,8 +224,13 @@ impl Kv {
     }
 
     /// 線形 Attention の状態を扱うか。
-    fn linear(&self) -> bool {
+    pub fn linear(&self) -> bool {
         self.limits.states > 0
+    }
+
+    /// 途中の長さから続けるためのブロックを残すか。RAM に移せなければ、すぐに捨てることになる。
+    fn pins(&self) -> bool {
+        !self.linear() && self.limits.window > 0 && self.limits.saved_blocks[1] > 0
     }
 
     /// 途中の長さから続けられるか。
@@ -159,6 +241,10 @@ impl Kv {
     fn reusable(&self, t: &Track, n: usize) -> bool {
         if self.linear() && n != t.len() {
             return false;
+        }
+        // ローカル層がなければ、その表のブロックは中身を持たない
+        if self.limits.window == 0 {
+            return true;
         }
         let first = self.limits.first_local(n as u32);
         (first..n.div_ceil(BLOCK)).all(|i| t.local[i] != NONE)
@@ -194,9 +280,10 @@ impl Kv {
         let all: Vec<_> = all.map(|(t, at)| (self.shared(t, prompt), t, at)).collect();
         // ほかの入力と分かれる長さは、今後も使われやすい
         let split = all.iter().map(|x| common(&x.1.tokens, prompt)).max();
-        let marks = [split.unwrap_or(0), prompt.len().saturating_sub(TAIL)];
+        let split = split.unwrap_or(0);
+        let marks = [split, prompt.len().saturating_sub(TAIL)];
         let found = all.into_iter().max_by_key(|x| x.0).filter(|x| x.0 > 0);
-        let from = found.map_or(NONE, |f| f.1.state);
+        let mut from = found.map_or(NONE, |f| f.1.state);
         let found = found.map(|(n, from, at)| {
             let full = n / BLOCK;
             let t = Track {
@@ -218,6 +305,26 @@ impl Kv {
             }
             None => Track::default(),
         };
+        if t.is_empty() {
+            from = NONE;
+        }
+        if self.pins() && !prompt.is_empty() {
+            // 同じ会話の途中を残したものは、まとめて新しくする
+            for c in &mut self.cached {
+                if prompt.starts_with(&c.track.tokens) {
+                    c.used = self.clock;
+                }
+            }
+            let window = self.limits.window as usize;
+            t.every = (self.limits.context as usize / PINS)
+                .max(4 * window)
+                .next_multiple_of(BLOCK);
+            for (n, split) in [(split, true), (marks[1], false)] {
+                if n > t.len() && n >= BLOCK && n < prompt.len() {
+                    t.pins.push((n, split));
+                }
+            }
+        }
         if self.linear() {
             let state = self.states.alloc();
             t.state = state.unwrap_or(NONE);
@@ -252,68 +359,214 @@ impl Kv {
         let (n, full) = (t.len(), t.global.len());
         t.global.iter().for_each(|&b| self.global.retain(b));
         t.local.iter().for_each(|&b| self.local.retain(b));
+        self.trim_to(&mut t, full * BLOCK);
+        let mut ready = Ok(());
         if let Some((g, l)) = part {
             // 場所を空ける間に、元のブロックが消えないようにする
             self.global.retain(g);
             self.local.retain(l);
-            let got = self.grow(&mut t, n);
-            let copied =
-                got.and_then(|()| b.copy_blocks(&[[g, t.global[full]]], &[[l, t.local[full]]]));
+            let room = self.grow(&mut t, n, b).is_ok();
+            if room {
+                let local = [[l, t.local[full]]];
+                let local = if l == NONE { &[][..] } else { &local };
+                ready = b.copy_blocks(&[[g, t.global[full]]], local);
+            }
             self.global.release(g);
             self.local.release(l);
-            if let Err(e) = copied {
+            // コンテキスト長に近い系列では、写す間に要る 1 つ分の場所がないことがある
+            if !room && (self.linear() || !self.reusable(&t, full * BLOCK)) {
                 self.release(t);
-                return Err(e);
+                return Ok(Track::default());
+            }
+            if !room {
+                t.tokens.truncate(full * BLOCK);
             }
         }
         self.trim(&mut t);
-        if !whole {
-            self.pin(&t);
+        let n = t.len();
+        if let Err(e) = ready.and_then(|()| self.fetch(&mut t, b)) {
+            self.release(t);
+            return Err(e);
+        }
+        if !whole && !self.linear() {
+            self.pin(&t, n / BLOCK * BLOCK, false);
         }
         Ok(t)
     }
 
-    /// 2 つの入力が途中で分かれたら、共通部分は今後も使われやすい。片方が先へ進んでローカル層の
-    /// ブロックを返しても残るよう、分かれ目までを別に持っておく。
-    fn pin(&mut self, t: &Track) {
-        let n = t.len() / BLOCK * BLOCK;
-        let known = |c: &Cached| c.track.len() == n && c.track.tokens == t.tokens[..n];
-        if n == 0 || self.linear() || !self.reusable(t, n) || self.cached.iter().any(known) {
+    /// 長さ `n` から続けるのに要るブロックを、`t` とは別に持っておく。`t` が先へ進んでローカル層のブロックを
+    /// 返しても、同じ書き出しの入力は `n` から始められる。
+    fn pin(&mut self, t: &Track, n: usize, split: bool) {
+        if n == 0 || !self.reusable(t, n) {
             return;
         }
+        let known = |c: &&mut Cached| c.track.len() == n && c.track.tokens == t.tokens[..n];
+        if let Some(c) = self.cached.iter_mut().find(known) {
+            c.split |= split;
+            return;
+        }
+        // 書きかけのブロックも共有する。元の系列が書くのは、`n` より後だけ
+        let blocks = n.div_ceil(BLOCK);
         let mut p = Track {
             tokens: t.tokens[..n].to_vec(),
-            global: t.global[..n / BLOCK].to_vec(),
-            local: t.local[..n / BLOCK].to_vec(),
+            global: t.global[..blocks].to_vec(),
+            local: t.local[..blocks].to_vec(),
             ..Track::default()
         };
         p.global.iter().for_each(|&b| self.global.retain(b));
         p.local.iter().for_each(|&b| self.local.retain(b));
-        self.trim(&mut p);
+        // 少し手前で分かれても使えるようにする
+        self.trim_to(&mut p, n.saturating_sub(TAIL));
         self.cached.push(Cached {
             track: p,
             used: self.clock,
+            split,
         });
     }
 
-    /// 長さ `n` まで書けるよう、ブロックを割り当てる。足りなければ、過去の系列を古い順に捨てる。
-    pub fn grow(&mut self, t: &mut Track, n: usize) -> Result<()> {
+    /// 長さ `n` まで書けるよう、ブロックを割り当てる。足りなければ、過去の系列のブロックを、古い順に RAM へ
+    /// 移すか捨てる。
+    pub fn grow(&mut self, t: &mut Track, n: usize, b: &mut dyn Backend) -> Result<()> {
         while t.global.len() < n.div_ceil(BLOCK) {
-            while self.global.free.is_empty() || self.local.free.is_empty() {
-                if !self.evict() {
-                    return Err(Error::Engine(
-                        pick("not enough KV blocks", "KV のブロックが足りません").into(),
-                    ));
-                }
-            }
+            self.room(Kind::Global, b)?;
+            self.room(Kind::Local, b)?;
             t.global.extend(self.global.alloc());
             t.local.extend(self.local.alloc());
         }
         Ok(())
     }
 
+    /// VRAM の空きを、1 つは作る。
+    fn room(&mut self, k: Kind, b: &mut dyn Backend) -> Result<()> {
+        while self.pool(k).free.is_empty() {
+            if !self.stow(k, b) && !self.evict(k) {
+                return Err(Error::Engine(
+                    pick("not enough KV blocks", "KV のブロックが足りません").into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 過去の系列だけが持つブロックのうち、最も長く使っていないものを RAM へ移す。短い系列のものなら、その系列を
+    /// 捨てる。どちらもできなければ `false`。
+    fn stow(&mut self, k: Kind, b: &mut dyn Backend) -> bool {
+        let pool = match k {
+            Kind::Global => &self.global,
+            Kind::Local => &self.local,
+        };
+        if self.full || pool.refs.len() == pool.vram as usize {
+            return false;
+        }
+        // ブロックごとの、最後に使った時刻と、過去の系列からの参照の数
+        let mut seen = vec![(0, 0); pool.vram as usize];
+        for c in &self.cached {
+            for &x in c.track.table(k).iter().filter(|&&x| x < pool.vram) {
+                let s: &mut (u64, u32) = &mut seen[x as usize];
+                *s = (s.0.max(c.used), s.1 + 1);
+            }
+        }
+        let own = |c: &Cached| {
+            let mut all = c.track.table(k).iter().rev().copied();
+            all.find(|&x| x < pool.vram && seen[x as usize] == (c.used, pool.refs[x as usize]))
+        };
+        let all = self.cached.iter().enumerate();
+        let found = all.filter_map(|(i, c)| Some((c.used, i, own(c)?))).min();
+        let Some((_, i, from)) = found else {
+            return false;
+        };
+        if self.cached[i].track.len() < SHORT {
+            let c = self.cached.swap_remove(i);
+            self.release(c.track);
+            return true;
+        }
+        let Some(to) = self.pool(k).spare.pop() else {
+            return false;
+        };
+        if copy(b, k, from, to).is_err() {
+            self.pool(k).spare.push(to);
+            self.full = true;
+            return false;
+        }
+        self.replace(k, from, to);
+        true
+    }
+
+    /// `t` のブロックのうち、RAM にあるものを VRAM へ戻す。
+    fn fetch(&mut self, t: &mut Track, b: &mut dyn Backend) -> Result<()> {
+        for k in [Kind::Global, Kind::Local] {
+            for i in 0..t.table(k).len() {
+                let from = t.table(k)[i];
+                if !self.pool(k).in_ram(from) {
+                    continue;
+                }
+                self.room(k, b)?;
+                let to = self.pool(k).free.pop().expect("just made room");
+                if let Err(e) = copy(b, k, from, to) {
+                    self.pool(k).free.push(to);
+                    return Err(e);
+                }
+                self.replace(k, from, to);
+                t.table_mut(k)[i] = to;
+            }
+        }
+        Ok(())
+    }
+
+    /// 過去の系列が持つブロック `from` を、中身を写した `to` に置き換える。
+    fn replace(&mut self, k: Kind, from: u32, to: u32) {
+        self.pool(k).moved(from, to);
+        for c in &mut self.cached {
+            let mut all = c.track.table_mut(k).iter_mut();
+            if let Some(x) = all.find(|x| **x == from) {
+                *x = to;
+            }
+        }
+    }
+
+    /// 過去の系列を 1 つ捨てる。長く使っていないものから、捨てれば `k` のブロックが空くものを選ぶ。
+    fn evict(&mut self, k: Kind) -> bool {
+        let pool = match k {
+            Kind::Global => &self.global,
+            Kind::Local => &self.local,
+        };
+        let frees = |c: &Cached| {
+            let held = c.track.table(k).iter().filter(|&&x| x != NONE);
+            held.filter(|&&x| pool.refs[x as usize] == 1).count()
+        };
+        let oldest = |all: &mut dyn Iterator<Item = &Cached>| all.map(|c| c.used).min();
+        let Some(used) = oldest(&mut self.cached.iter().filter(|c| frees(c) > 0)) else {
+            return self.evict_oldest();
+        };
+        // 時刻が同じものは、1 つの会話の途中を残したもの。長さの順に並べ、なくても前後から続けやすいものを捨てる。
+        // 会話は終わりに近いところで分かれやすいので、終わりから遠いほど粗く残す
+        let mut same: Vec<usize> = (0..self.cached.len())
+            .filter(|&i| self.cached[i].used == used)
+            .collect();
+        same.sort_by_key(|&i| self.cached[i].track.len());
+        let len = |at: usize| self.cached[same[at]].track.len();
+        let last = len(same.len() - 1);
+        let cost = |at: usize| {
+            let c = &self.cached[same[at]];
+            let before = if at == 0 { 0 } else { len(at - 1) };
+            let after = if at + 1 < same.len() {
+                len(at + 1)
+            } else {
+                last + last - before
+            };
+            let weight = if c.split { 4.0 } else { 1.0 };
+            weight * (after - before) as f64 / (last - len(at) + 4096) as f64 / frees(c) as f64
+        };
+        let all = (0..same.len()).filter(|&at| frees(&self.cached[same[at]]) > 0);
+        let least = all.min_by(|&a, &b| cost(a).total_cmp(&cost(b)));
+        let i = same[least.expect("one of them frees a block")];
+        let c = self.cached.swap_remove(i);
+        self.release(c.track);
+        true
+    }
+
     /// 最も長く使っていない、過去の系列を捨てる。
-    fn evict(&mut self) -> bool {
+    fn evict_oldest(&mut self) -> bool {
         let oldest = (0..self.cached.len()).min_by_key(|&i| self.cached[i].used);
         let Some(i) = oldest else { return false };
         let c = self.cached.swap_remove(i);
@@ -330,7 +583,7 @@ impl Kv {
             if let Some(s) = self.saved.alloc() {
                 return Some(self.limits.states + s);
             }
-            if !self.evict() {
+            if !self.evict_oldest() {
                 return None;
             }
         }
@@ -388,8 +641,19 @@ impl Kv {
 
     /// KV に書いたトークンを加え、範囲から外れたローカル層のブロックを返す。
     pub fn advance(&mut self, t: &mut Track, tokens: impl IntoIterator<Item = u32>) {
+        let from = t.len();
         t.tokens.extend(tokens);
         debug_assert!(t.len() <= t.global.len() * BLOCK);
+        // ローカル層のブロックは、まだ前の長さの分だけを返してある
+        if let Some(n) = t.len().checked_div(t.every).map(|k| k * t.every)
+            && n > from
+        {
+            self.pin(t, n, false);
+        }
+        while let Some(at) = t.pins.iter().position(|p| p.0 <= t.len()) {
+            let (n, split) = t.pins.swap_remove(at);
+            self.pin(t, n, split);
+        }
         if let Some((n, state)) = t.saving.take() {
             // 書きかけのブロックも共有する。元の系列が書くのは、残した長さより後だけ
             let blocks = n.div_ceil(BLOCK);
@@ -407,13 +671,19 @@ impl Kv {
             self.cached.push(Cached {
                 track: p,
                 used: self.clock,
+                split: false,
             });
         }
         self.trim(t);
     }
 
     fn trim(&mut self, t: &mut Track) {
-        let first = self.limits.first_local(t.len() as u32).min(t.local.len());
+        self.trim_to(t, t.len());
+    }
+
+    /// 長さ `n` から続けるのに使わない、ローカル層のブロックを返す。
+    fn trim_to(&mut self, t: &mut Track, n: usize) {
+        let first = self.limits.first_local(n as u32).min(t.local.len());
         for b in t.local[..first].iter_mut().rev() {
             if *b == NONE {
                 break;
@@ -426,6 +696,13 @@ impl Kv {
     /// 系列を終える。`keep` なら、次の入力のために残す。
     pub fn close(&mut self, mut t: Track, keep: bool, b: &mut dyn Backend) -> Result<()> {
         self.clock += 1;
+        // まとめて読む計算をやめたときは、書き終えていないブロックを持っている
+        for k in [Kind::Global, Kind::Local] {
+            let blocks = t.len().div_ceil(BLOCK);
+            let extra = t.table_mut(k).drain(blocks..).collect::<Vec<_>>();
+            extra.into_iter().for_each(|x| self.pool(k).release(x));
+        }
+        t.pins.clear();
         if self.linear() {
             let same = |c: &&mut Cached| c.track.tokens == t.tokens;
             if let Some(c) = self.cached.iter_mut().find(same) {
@@ -441,6 +718,7 @@ impl Kv {
                     self.cached.push(Cached {
                         track: t,
                         used: self.clock,
+                        split: false,
                     });
                     return Ok(());
                 }
@@ -460,6 +738,7 @@ impl Kv {
             self.cached.push(Cached {
                 track: t,
                 used: self.clock,
+                split: false,
             });
         } else {
             self.release(t);
@@ -481,9 +760,9 @@ impl Kv {
         }
     }
 
-    /// 使用中のブロックの数(グローバル、ローカル)。過去の系列の分も含む。
+    /// VRAM の、使用中のブロックの数(グローバル、ローカル)。過去の系列の分も含む。
     pub fn used(&self) -> (usize, usize) {
-        let used = |p: &Pool| p.refs.len() - p.free.len();
+        let used = |p: &Pool| p.vram as usize - p.free.len();
         (used(&self.global), used(&self.local))
     }
 
@@ -516,10 +795,18 @@ impl Kv {
                 held.for_each(|&b| want[b as usize] += 1);
             });
             assert_eq!(want, pool.refs, "reference counts");
-            let mut free = pool.free.clone();
+            let mut free = [&pool.free[..], &pool.spare].concat();
             free.sort_unstable();
             free.dedup();
-            assert_eq!(free.len(), pool.free.len(), "freed twice");
+            assert_eq!(
+                free.len(),
+                pool.free.len() + pool.spare.len(),
+                "freed twice"
+            );
+            assert!(pool.free.iter().all(|&b| b < pool.vram));
+            assert!(pool.spare.iter().all(|&b| b >= pool.vram));
+            let mut held = active.iter().flat_map(|t| of(t));
+            assert!(held.all(|&b| b < pool.vram || b == NONE), "used in RAM");
             assert!(free.iter().all(|&b| pool.refs[b as usize] == 0));
             let zero = pool.refs.iter().filter(|&&r| r == 0).count();
             assert_eq!(zero, free.len(), "leak");
@@ -545,6 +832,7 @@ mod tests {
             global_blocks: blocks,
             local_blocks: blocks,
             window,
+            saved_blocks: [0; 2],
             states: 0,
             saved_states: 0,
             draft: None,
@@ -588,7 +876,7 @@ mod tests {
             };
             let k = b.submit(&s).unwrap();
             b.wait(k).unwrap();
-            kv.grow(t, t.len() + chunk.len()).unwrap();
+            kv.grow(t, t.len() + chunk.len(), b).unwrap();
             let all: Vec<u32> = (0..chunk.len() as u32).collect();
             let save = kv.save(t, chunk.len());
             let c = Commit {
@@ -695,9 +983,131 @@ mod tests {
         assert_eq!(kv.lookup(&[4; 400], [].into_iter()), 399);
         assert_eq!(kv.lookup(&[2; 400], [].into_iter()), 0);
         let mut t = Track::default();
-        assert!(kv.grow(&mut t, 5 * BLOCK).is_err(), "全部捨てても足りない");
+        assert!(
+            kv.grow(&mut t, 5 * BLOCK, &mut b).is_err(),
+            "全部捨てても足りない"
+        );
         kv.close(t, false, &mut b).unwrap();
         assert_eq!(kv.used(), (0, 0));
+    }
+
+    /// VRAM にはローカル層のブロックが 1 系列分しかない。
+    fn tiered(saved: [u32; 2]) -> Limits {
+        Limits {
+            context: 16384,
+            max_read: 512,
+            local_blocks: 11,
+            saved_blocks: saved,
+            ..limits(64, 2048)
+        }
+    }
+
+    /// `prompt` と `reply` を計算して残す。使い回した長さを返す。
+    fn chat(kv: &mut Kv, b: &mut MockBackend, prompt: &[u32], reply: &[u32]) -> usize {
+        let mut t = kv.open(prompt, [].into_iter(), b).unwrap();
+        let reused = t.len();
+        fill(kv, b, &mut t, prompt);
+        fill(kv, b, &mut t, &[prompt, reply].concat());
+        kv.audit(&[&t]);
+        kv.close(t, true, b).unwrap();
+        kv.audit(&[]);
+        reused
+    }
+
+    fn part(tag: u32, n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| tag * 30 + i % 30).collect()
+    }
+
+    /// 途中に短い別のリクエストが入っても、会話の続きは計算し直さない。
+    #[test]
+    fn an_interruption_does_not_lose_the_conversation() {
+        for (saved, want) in [([0; 2], 0), ([64, 108], 6100)] {
+            let l = tiered(saved);
+            let (mut kv, mut b) = (Kv::new(l), mock(l));
+            let first = part(1, 6000);
+            assert_eq!(chat(&mut kv, &mut b, &first, &part(2, 100)), 0);
+            for i in 0..3 {
+                assert_eq!(chat(&mut kv, &mut b, &part(3 + i, 900), &[7; 300]), 0);
+            }
+            let next = [first, part(2, 100), part(8, 50)].concat();
+            assert_eq!(chat(&mut kv, &mut b, &next, &[]), want);
+        }
+        // グローバル層も足りなくなるほど長いとき
+        let l = tiered([64, 108]);
+        let (mut kv, mut b) = (Kv::new(l), mock(l));
+        let first = part(1, 9000);
+        chat(&mut kv, &mut b, &first, &[]);
+        chat(&mut kv, &mut b, &part(2, 12000), &[]);
+        assert_eq!(chat(&mut kv, &mut b, &first, &[]), 8999);
+    }
+
+    /// 先へ進んだ後でも、途中で分かれた入力は、その手前から続けられる。
+    #[test]
+    fn prompts_that_split_in_the_middle_resume_near_the_split() {
+        let l = tiered([64, 108]);
+        let (mut kv, mut b) = (Kv::new(l), mock(l));
+        let system = part(1, 9000);
+        let first = [&system[..], &part(2, 3000)].concat();
+        chat(&mut kv, &mut b, &first, &part(3, 2000));
+        // 長い応答を書き換えた続き。応答の始まりの少し前から続ける
+        let next = [&first[..], &part(4, 400)].concat();
+        assert_eq!(chat(&mut kv, &mut b, &next, &[]), first.len() - TAIL);
+        // 初めて分かれたときは、決まった間隔で残したところから
+        let other = |tag: u32| [&system[..], &part(tag, 4000)].concat();
+        assert_eq!(chat(&mut kv, &mut b, &other(5), &[]), 8192);
+        // 分かれた長さは、次から使い回せる
+        assert_eq!(chat(&mut kv, &mut b, &other(6), &[]), system.len());
+        assert!(kv.cached.len() < 12, "{}", kv.cached.len());
+    }
+
+    /// RAM が足りなければ、会話の途中を間引いて、始めのほうと終わりを残す。
+    #[test]
+    fn a_long_conversation_keeps_the_start_and_the_end() {
+        let l = tiered([64, 40]);
+        let (mut kv, mut b) = (Kv::new(l), mock(l));
+        let system = part(1, 3000);
+        chat(
+            &mut kv,
+            &mut b,
+            &[&system[..], &part(2, 3000)].concat(),
+            &[],
+        );
+        let mut all = [&system[..], &part(3, 3000)].concat();
+        chat(&mut kv, &mut b, &all, &[]);
+        for i in 0..12 {
+            let before = all.len();
+            all.extend(part(10 + i, 700));
+            assert_eq!(chat(&mut kv, &mut b, &all, &[]), before);
+        }
+        let other = [&system[..], &part(4, 3000)].concat();
+        assert_eq!(chat(&mut kv, &mut b, &other, &[]), system.len());
+        assert_eq!(kv.lookup(&all, [].into_iter()), all.len() - 1);
+    }
+
+    /// ローカル層がなければ、どの長さからでも続けられる。
+    #[test]
+    fn without_local_layers_any_prefix_is_reused() {
+        let l = limits(16, 0);
+        let (mut kv, mut b) = (Kv::new(l), mock(l));
+        let all = part(1, 2000);
+        chat(&mut kv, &mut b, &all, &[]);
+        for n in [1024, 1500, 300] {
+            let other = [&all[..n], &part(2, 100)].concat();
+            assert_eq!(chat(&mut kv, &mut b, &other, &[]), n);
+        }
+    }
+
+    /// 写す間の 1 つ分の場所がなくても、いっぱいのブロックは使い回す。
+    #[test]
+    fn a_full_context_can_still_be_reused() {
+        // 状態と、範囲から外れたローカル層のブロックは、手前の長さには使えない
+        for (l, want) in [(limits(4, 0), 768), (limits(4, 300), 0), (linear(4, 4), 0)] {
+            let (mut kv, mut b) = (Kv::new(l), mock(l));
+            let mut all = part(1, 1000);
+            chat(&mut kv, &mut b, &all, &[]);
+            all.extend([999; 10]);
+            assert_eq!(chat(&mut kv, &mut b, &all, &[]), want);
+        }
     }
 
     proptest! {
@@ -707,9 +1117,10 @@ mod tests {
         fn random_use_never_leaks(
             window in prop::sample::select(vec![0u32, 100, 700]),
             saved in prop::sample::select(vec![None, Some(0u32), Some(1), Some(3)]),
+            ram in prop::array::uniform2(prop::sample::select(vec![0u32, 1, 7, 40])),
             ops in prop::collection::vec((0u8..4, 0u32..3, 1usize..700, 0usize..4), 1..40),
         ) {
-            let l = Limits { window, ..saved.map_or(limits(24, 0), |s| linear(24, s)) };
+            let l = Limits { window, saved_blocks: ram, ..saved.map_or(limits(24, 0), |s| linear(24, s)) };
             let (mut kv, mut b) = (Kv::new(l), mock(l));
             let mut live: Vec<Track> = Vec::new();
             for (op, family, n, at) in ops {

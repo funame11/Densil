@@ -528,6 +528,7 @@ impl Prepared {
             draft: None,
             states: s.sequences,
             saved_states: 0,
+            saved_blocks: [0; 2],
         };
         let engine = Native::load(file, &native, self.direct(), progress)?;
         Ok(Some(Small::new(Box::new(engine))))
@@ -559,6 +560,7 @@ impl Prepared {
             draft: self.drafter,
             states: s.sequences,
             saved_states: p.saved_states,
+            saved_blocks: p.saved_blocks,
         };
         // 語彙の準備にも時間がかかるので、重みを読む間に進める
         let (text, engines) = std::thread::scope(|s| {

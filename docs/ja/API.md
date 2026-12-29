@@ -72,7 +72,7 @@ print(r.choices[0].message.content)
 | 503 | 待っているリクエストが上限(`--max-waiting`)に達している |
 | 500 | 計算エンジンの故障など |
 
-接続を切ると、そのリクエストの推論は止まり、KV が解放される。
+接続を切ると、そのリクエストの推論は止まる。計算し終えた分は残るので、同じ入力を送り直せば続きから始まる。
 
 ## JSON とツールの制約
 
@@ -102,7 +102,7 @@ curl http://127.0.0.1:8080/metrics
 | `densil_rho` | 毎ステップ読む重みのうち、VRAM に置いた割合 |
 | `densil_tier_bytes{tier}`、`densil_ffn_layers{place}` | VRAM の配分と、FFN の担当 |
 | `densil_tier3_hit_ratio` | FFN の計算のうち、VRAM に常駐する層で済んだ割合 |
-| `densil_kv_blocks_used{kind}` | 使用中の KV。次に使い回すために残している分を含む |
+| `densil_kv_blocks_used{kind}` | VRAM の、使用中の KV。次に使い回すために残している分を含む |
 | `densil_pressure_level` | メモリの逼迫による縮退の段階(0〜4) |
 
 ## 確かめ方

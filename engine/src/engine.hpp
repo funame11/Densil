@@ -263,6 +263,7 @@ class Engine {
   KvPool global_, local_, draft_kv_;
   StatePool states_;
   std::vector<HostMem> saved_;  // RAM に置く状態。使い始めるまで空
+  std::vector<HostMem> saved_kv_[2];  // RAM に置く、グローバル層とローカル層の KV のブロック。使い始めるまで空
   // 中間特徴 [層 * D][T]、畳み込みの係数、特徴をまとめる行列、候補を絞る行列
   float *feat_ = nullptr, *dyn_ = nullptr, *feat_norm_ = nullptr, *draft_norm_ = nullptr;
   uint8_t *feat_at_ = nullptr, *selector_ = nullptr;

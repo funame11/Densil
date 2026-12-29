@@ -48,6 +48,8 @@ pub struct NativeConfig {
     /// 線形 Attention の状態を、VRAM と RAM に置く数。線形 Attention のないモデルでは使わない。
     pub states: u32,
     pub saved_states: u32,
+    /// KV のブロックを RAM に置く数(グローバル、ローカル)。
+    pub saved_blocks: [u32; 2],
 }
 
 /// 起動後に分かる値。
@@ -416,6 +418,8 @@ impl Native {
             global_kv_heads: m.global.map_or(0, |g| g.kv),
             global_head_dim: m.global.map_or(0, |g| g.dim),
             max_read: c.max_read,
+            saved_global_blocks: c.saved_blocks[0],
+            saved_local_blocks: c.saved_blocks[1],
             reserved: 0,
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
@@ -428,6 +432,7 @@ impl Native {
             max_seqs: c.max_seqs,
             global_blocks: c.global_blocks,
             local_blocks: c.local_blocks,
+            saved_blocks: c.saved_blocks,
             window: windows.chain(d.map(|d| d.window)).max().unwrap_or(0),
             states,
             saved_states,
