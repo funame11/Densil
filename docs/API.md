@@ -74,6 +74,18 @@ Reasoning is returned in `reasoning_content`, which OpenAI's API does not have. 
 
 If you close the connection, Densil stops working on that request. The part already computed is kept, so sending the same input again continues from there.
 
+## Saved conversations
+
+`densil serve` saves the computed state (KV cache) of finished conversations to disk. Long conversations then continue without being read again, even after the server restarts.
+
+- The files are in `%LOCALAPPDATA%\densil\kv`, or in `kv` under the folder set by the environment variable `DENSIL_CACHE`. The server prints the location when it starts.
+- `--kv-disk` sets the limit in GiB (8 by default). Densil also never uses more than a quarter of the free disk space. When the limit is reached, the least recently used conversations are deleted. So are conversations not used for 14 days.
+- The files are encrypted (AES-256-GCM). On Windows, the key is stored so that only the signed-in user can unlock it (DPAPI), and files copied to another PC or user cannot be read. This does not protect against programs running as the same user. On other systems, the key is in a file only you can read, so anyone who copies the whole folder can read the conversations.
+- To save nothing, start the server with `--kv-disk 0`. To delete existing files, stop the server and delete the folder.
+- Only conversations of 1,024 tokens or more are saved, after about 10 seconds without requests.
+
+Files from another model, drafter or Densil version are not used.
+
 ## JSON and tool constraints
 
 With `json_object`, `json_schema` or `tools`, Densil removes every token that breaks the grammar before it samples. The same constraint applies to drafted tokens. **Any JSON that finishes generating is guaranteed to match the schema.**

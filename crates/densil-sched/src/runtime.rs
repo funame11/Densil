@@ -4,6 +4,7 @@ use crate::choose::{self, Method, Pace};
 use crate::pressure::{Level, Memory, Pressure};
 use crate::sched::{Config, Event, Request, Scheduler, Summary};
 use crate::small::Small;
+use crate::store::{self, Store};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use densil_core::{Drafter, Error, ModelConfig, Result, pick, tr};
@@ -12,8 +13,10 @@ use densil_engine::{
     Token,
 };
 use densil_format::dnst::{Dnst, Draft, Index};
+use densil_plan::calibrate::folder;
 use densil_plan::hardware::Power;
 use densil_plan::layout::{KV_BLOCK, MAX_BATCH, MAX_READ};
+use densil_plan::machine::free_space;
 use densil_plan::speed::Known;
 use densil_plan::{
     Calibration, Learned, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, Speeds, plan,
@@ -48,6 +51,8 @@ pub struct Options {
     pub small: Option<PathBuf>,
     /// 担当とメモリの使い方を、実行中に見直す。
     pub adapt: bool,
+    /// 終わった会話の KV を、このバイト数までファイルに残す。0 なら残さない。
+    pub disk: u64,
 }
 
 impl Default for Options {
@@ -66,6 +71,7 @@ impl Default for Options {
             drafter: None,
             small: None,
             adapt: true,
+            disk: 0,
         }
     }
 }
@@ -480,6 +486,11 @@ impl Prepared {
         })
     }
 
+    /// 終わった会話の KV を、`bytes` までファイルに残す。
+    pub fn keep_on_disk(&mut self, bytes: u64) {
+        self.forecast.options.disk = bytes;
+    }
+
     /// 読み込む重みのバイト数。
     pub fn total_bytes(&self) -> u64 {
         let i = &self.file.index;
@@ -534,6 +545,39 @@ impl Prepared {
         Ok(Some(Small::new(Box::new(engine))))
     }
 
+    /// 前に残した KV のファイルを開く。
+    fn open_store(&self, sched: &mut Scheduler, engine: &mut Native) -> Result<()> {
+        let room = self.options.disk;
+        let Some(root) = folder().map(|f| f.join("kv")).filter(|_| room > 0) else {
+            return Ok(());
+        };
+        // 重み、ドラフター、計算の版のどれかが違えば、KV の中身も違う
+        let index = &self.file.index;
+        let blobs = index.tensors.iter().map(|t| &t.blob);
+        let draft = index
+            .drafters()
+            .filter(|d| Some(d.config.kind) == self.drafter);
+        let blobs = blobs.chain(draft.flat_map(|d| &d.tensors).map(|t| &t.blob));
+        let mut h = blake3::Hasher::new();
+        h.update(env!("CARGO_PKG_VERSION").as_bytes());
+        h.update(format!("{:?} {:?}", index.model, self.drafter).as_bytes());
+        blobs.for_each(|b| {
+            h.update(b.blake3.as_bytes());
+        });
+        let id = h.finalize();
+        sched.attach(engine, |sizes, limits| {
+            let dir = root.join(
+                &blake3::hash(&[id.as_bytes(), bytes(&sizes).as_slice()].concat()).to_hex()[..16],
+            );
+            store::sweep(&root, &dir);
+            std::fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
+            // ほかのことに使う分を残す
+            let room = room.min(free_space(&dir)? / 4);
+            Store::open(&dir, room, sizes, limits)
+        })?;
+        Ok(())
+    }
+
     /// 重みを読み込み、計算できる状態にする。`progress` には読み込んだバイト数を渡す。
     pub fn start(self, config: Config, progress: &mut dyn FnMut(u64)) -> Result<Runtime> {
         let (s, p) = (self.shape, &self.plan);
@@ -573,7 +617,7 @@ impl Prepared {
             (text.join(), engines)
         });
         let (tokenizer, chat) = text.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-        let (small, engine) = engines?;
+        let (small, mut engine) = engines?;
         let config = Config {
             max_active: s.sequences as usize,
             ..config
@@ -585,6 +629,11 @@ impl Prepared {
         sched.tuner = Some(tuner);
         sched.small = small;
         let now = Instant::now();
+        // 残せなくても、計算はできる
+        let log = match self.open_store(&mut sched, &mut engine) {
+            Ok(()) => Vec::new(),
+            Err(e) => vec![no_store(&e)],
+        };
         let wanted = self.options.gpu.clone();
         Ok(Runtime {
             pcie_peak: engine.info()?.pcie_peak,
@@ -592,9 +641,10 @@ impl Prepared {
                 start: now,
                 checked: now,
                 pressure: Pressure::default(),
-                log: Vec::new(),
+                log,
                 usual: true,
                 saved: now,
+                worked: now,
             },
             probe: Box::new(move || {
                 let m = Machine::detect(wanted.as_deref())?;
@@ -607,6 +657,17 @@ impl Prepared {
             prepared: self,
         })
     }
+}
+
+fn bytes(sizes: &[u64]) -> Vec<u8> {
+    sizes.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+fn no_store(e: &Error) -> String {
+    tr!(
+        "The KV cache is not saved to disk: {e}",
+        "KV キャッシュをディスクに残せません: {e}"
+    )
 }
 
 /// 語彙と、会話の書式。
@@ -685,6 +746,8 @@ struct Adapt {
     usual: bool,
     /// 学んだ係数を最後に保存した時刻。
     saved: Instant,
+    /// 最後にリクエストを進めた時刻。
+    worked: Instant,
 }
 
 pub struct Runtime {
@@ -716,12 +779,41 @@ impl Runtime {
         Ok(s)
     }
 
+    /// 終わった会話の KV を残す場所。残さないなら `None`。
+    pub fn saves_to(&self) -> Option<PathBuf> {
+        self.sched
+            .saving()
+            .then(folder)
+            .flatten()
+            .map(|f| f.join("kv"))
+    }
+
     /// 受け付けたリクエストを 1 ステップ進める。
     pub fn step(&mut self) -> Result<Vec<Event>> {
         if self.prepared.options.adapt {
             self.watch_memory()?;
         }
-        self.sched.step(&mut self.engine)
+        let r = self.sched.step(&mut self.engine);
+        self.adapt.worked = Instant::now();
+        r
+    }
+
+    /// することがない間に呼ぶ。終わった会話の KV を、少しずつファイルに書く。すぐに続きを書くべきなら `true`。
+    pub fn rest(&mut self) -> Result<bool> {
+        /// ツールを使う会話では、数秒おきに続きが届く。そのたびに書かなくて済むように待つ秒数。
+        const QUIET: u64 = 10;
+        self.watch_memory()?;
+        Ok(self.adapt.worked.elapsed().as_secs() >= QUIET && self.keep())
+    }
+
+    /// KV を 1 つファイルに書く。まだあれば `true`。書けなければ、もう書かない。
+    fn keep(&mut self) -> bool {
+        let r = self.sched.keep(&mut self.engine);
+        r.unwrap_or_else(|e| {
+            self.sched.detach();
+            self.adapt.log.push(no_store(&e));
+            false
+        })
     }
 
     /// 1 つのリクエストを最後まで進める。`on_token` が Break を返せば取り消す。
@@ -985,6 +1077,9 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.remember();
+        // 終わるのを長く待たせない
+        let start = Instant::now();
+        while start.elapsed().as_secs() < 5 && self.keep() {}
     }
 }
 

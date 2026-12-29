@@ -92,43 +92,54 @@ struct Server {
     worker: Option<JoinHandle<Result<()>>>,
 }
 
+/// 模擬の推論と、HTTP の側が使うもの。
+fn parts(
+    source: &str,
+    pause_ms: u64,
+    max_waiting: usize,
+    breaks: Option<u32>,
+) -> (Mock, App, std::sync::mpsc::Receiver<worker::Job>) {
+    let l = Limits {
+        vocab: 261,
+        context: 2048,
+        max_batch: 64,
+        max_read: 0,
+        max_picks: 32,
+        max_seqs: 8,
+        global_blocks: 64,
+        local_blocks: 64,
+        window: 300,
+        states: 0,
+        saved_states: 0,
+        saved_blocks: [0; 2],
+        draft: None,
+    };
+    let b = MockBackend::new(l, Box::new(echo), Box::new(|_| Duration::from_millis(1)));
+    let times = StepTimes::new(vec![0.001; 64], 0.0);
+    let c = Config {
+        max_active: 2,
+        max_waiting,
+        // 1 ステップに 1 トークンだけ進め、`pause_ms` で長さを決められるようにする
+        speculation: Speculation::Off,
+        ..Config::default()
+    };
+    let m = Mock {
+        s: Scheduler::new(&b, c, times),
+        b,
+        pause: Duration::from_millis(pause_ms),
+        breaks,
+    };
+    let (client, from) = Client::new(&m);
+    let chat = ChatTemplate::new(source, String::new(), String::new()).unwrap();
+    let mut app = App::new("m".into(), tokenizer(), Some(chat), [261, 2048], client);
+    app.defaults = Sampling::GREEDY;
+    (m, app, from)
+}
+
 impl Server {
     fn new(pause_ms: u64, max_waiting: usize, breaks: Option<u32>) -> Self {
-        let l = Limits {
-            vocab: 261,
-            context: 2048,
-            max_batch: 64,
-            max_read: 0,
-            max_picks: 32,
-            max_seqs: 8,
-            global_blocks: 64,
-            local_blocks: 64,
-            window: 300,
-            states: 0,
-            saved_states: 0,
-            saved_blocks: [0; 2],
-            draft: None,
-        };
-        let b = MockBackend::new(l, Box::new(echo), Box::new(|_| Duration::from_millis(1)));
-        let times = StepTimes::new(vec![0.001; 64], 0.0);
-        let c = Config {
-            max_active: 2,
-            max_waiting,
-            // 1 ステップに 1 トークンだけ進め、`pause_ms` で長さを決められるようにする
-            speculation: Speculation::Off,
-            ..Config::default()
-        };
-        let mut m = Mock {
-            s: Scheduler::new(&b, c, times),
-            b,
-            pause: Duration::from_millis(pause_ms),
-            breaks,
-        };
-        let (client, from) = Client::new(&m);
         let source = "{{ messages[-1].content }}<|go|>";
-        let chat = ChatTemplate::new(source, String::new(), String::new()).unwrap();
-        let mut app = App::new("m".into(), tokenizer(), Some(chat), [261, 2048], client);
-        app.defaults = Sampling::GREEDY;
+        let (mut m, app, from) = parts(source, pause_ms, max_waiting, breaks);
         let metrics = app.metrics.clone();
         let http = Http::start(Arc::new(app), "127.0.0.1:0".parse().unwrap()).unwrap();
         let shared = metrics.clone();
@@ -368,4 +379,47 @@ fn stops_even_while_answering() {
     let t = Instant::now();
     s.stop().unwrap();
     assert!(t.elapsed() < GRACE * 3);
+}
+
+/// 会話の始めに書く、推論の深さと日付の場所を見つける。
+#[test]
+fn finds_the_settings_written_before_the_conversation() {
+    let source = "{% set e = {'low': 'L', 'medium': 'M', 'xhigh': 'X'} %}\
+        <|start|>{{ current_date }} {{ messages[0].content }} \
+        effort {{ e[reasoning_effort | default('xhigh')] }}.<|eot|>\
+        {% for m in messages[1:] %}<|start|>{{ m.content }}<|eot|>{% endfor %}<|go|>";
+    let (_m, app, _from) = parts(source, 0, 1, None);
+    let order = |effort: Value, last: &str| {
+        let messages = json!([
+            {"role": "system", "content": "Be kind."},
+            {"role": "user", "content": last},
+        ]);
+        let b = json!({"messages": messages, "reasoning_effort": effort});
+        api::chat(&app, b).unwrap().request
+    };
+    let (a, b) = (
+        order("low".into(), "one two"),
+        order(Value::Null, "one two"),
+    );
+    let differ: Vec<usize> = (0..a.prompt.len())
+        .filter(|&i| a.prompt[i] != b.prompt[i])
+        .collect();
+    for r in [&a, &b] {
+        // 日付の 10 文字と、推論の深さの 1 文字
+        assert_eq!(r.loose[0], 1..11);
+        assert_eq!(r.loose[1], differ[0]..differ[0] + 1);
+        assert_eq!(r.loose.len(), 2);
+        assert_eq!(r.prompt[r.shared], u32::from(b'o'));
+    }
+    // 深さによって文章ごと変わるテンプレートと、使わないテンプレートでは、何も見つからない
+    for source in [
+        "{% if reasoning_effort == 'low' %}Think briefly.{% endif %}{{ messages[-1].content }}<|go|>",
+        "{{ messages[-1].content }}<|go|>",
+    ] {
+        let (_m, app, _from) = parts(source, 0, 1, None);
+        for effort in ["low", "medium"] {
+            let b = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": effort});
+            assert!(api::chat(&app, b).unwrap().request.loose.is_empty());
+        }
+    }
 }

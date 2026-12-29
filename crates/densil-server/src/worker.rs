@@ -19,9 +19,9 @@ pub trait Core {
     fn is_full(&self) -> bool;
     fn canceller(&self) -> Canceller;
     fn snapshot(&self) -> Result<Snapshot>;
-    /// することがない間、ときどき呼ばれる。
-    fn rest(&mut self) -> Result<()> {
-        Ok(())
+    /// することがない間、ときどき呼ばれる。`true` を返すと、すぐにまた呼ばれる。
+    fn rest(&mut self) -> Result<bool> {
+        Ok(false)
     }
     /// 利用者に知らせる出来事。
     fn take_log(&mut self) -> Vec<String> {
@@ -48,8 +48,8 @@ impl Core for Runtime {
     fn snapshot(&self) -> Result<Snapshot> {
         Snapshot::of(self)
     }
-    fn rest(&mut self) -> Result<()> {
-        self.watch_memory()
+    fn rest(&mut self) -> Result<bool> {
+        Runtime::rest(self)
     }
     fn take_log(&mut self) -> Vec<String> {
         Runtime::take_log(self)
@@ -172,11 +172,14 @@ fn drive(
     metrics: &Metrics,
     open: &mut HashMap<Id, Open>,
 ) -> Result<()> {
+    let mut more = false;
     loop {
         if core.is_idle() {
-            match from.recv_timeout(Duration::from_secs(1)) {
+            let wait = Duration::from_secs(u64::from(!more));
+            more = false;
+            match from.recv_timeout(wait) {
                 Ok(j) => accept(core, j, metrics, open),
-                Err(RecvTimeoutError::Timeout) => core.rest()?,
+                Err(RecvTimeoutError::Timeout) => more = core.rest()?,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }

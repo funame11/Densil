@@ -5,7 +5,10 @@
 ## Unreleased
 
 - **Long conversations are no longer read again after an interruption.** The KV cache that does not fit in VRAM now moves to RAM instead of being discarded. With Muse Glimmer 1.5 30B, a 4,600-token conversation interrupted by a short request continues in 1.2 seconds instead of 10; the longer the conversation, the larger the difference. Speed, VRAM use and replies do not change. It uses up to 2 GiB of free RAM.
-- **Input that changes partway is reused up to near the change,** for example when a client drops the reasoning from earlier replies or changes the reasoning effort. Models with a sliding window (Muse Glimmer, Gemma 4) or with DFlash-2 used to start over in most of these cases. Models without one started over when the change was in an earlier block of 256 tokens.
+- **Changing the reasoning effort or the date no longer makes Densil read a long conversation again.** This applies to Muse Glimmer. After changing the effort in a 7,200-token conversation, the reply starts in 1.4 to 1.7 seconds. Only the part around the changed setting is recomputed and the rest is reused, so the result differs slightly from reading everything again. On average, the difference is within the tolerance of the quality tests ([measurements](QUALITY.md#approximation-when-the-reasoning-effort-changes)).
+- **Conversations continue after `densil serve` restarts.** The computed state of finished conversations is saved to disk, up to 8 GiB. A 7,300-token conversation continued in 1.6 seconds after a restart (Muse Glimmer). With Qwen3.8, a 5,900-token conversation took 2 seconds instead of 18. The files are encrypted. Use `--kv-disk 0` to save nothing ([details](API.md#saved-conversations)).
+- **New conversations reuse the same system prompt and tools.**
+- **Input that changes partway is reused up to near the change,** for example when a client drops the reasoning from earlier replies. Models with a sliding window (Muse Glimmer, Gemma 4) or with DFlash-2 used to start over in most of these cases. Models without one started over when the change was in an earlier block of 256 tokens.
 - Cancelled requests keep what they have computed.
 - Fixed an error when continuing a conversation that nearly fills the context.
 - For developers: the engine ABI is now 12.

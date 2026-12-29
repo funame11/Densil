@@ -16,10 +16,12 @@ densil-engine = { path = "crates/densil-engine" }
 densil-sched = { path = "crates/densil-sched" }
 densil-text = { path = "crates/densil-text" }
 densil-server = { path = "crates/densil-server" }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4.6", features = ["derive"] }
 blake3 = { version = "1.8", features = ["rayon"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
 half = "2.7"
 libloading = "0.9"
 llguidance = "1.11"
@@ -36,7 +38,7 @@ sha2 = "0.11"
 tempfile = "3"
 tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "normalizers", "regex"] }
 tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-windows = { version = "0.101", features = ["Win32_Graphics_Dxgi", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_SystemInformation"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_SystemInformation"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

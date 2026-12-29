@@ -121,6 +121,8 @@ impl World {
 
 fn request(prompt: Vec<u32>, max_tokens: u32) -> Request {
     Request {
+        loose: Vec::new(),
+        shared: 0,
         prompt,
         params: Params {
             max_tokens,
@@ -540,6 +542,35 @@ fn a_shared_system_prompt_is_computed_once() {
     let id = w.s.submit(request(p, 1)).unwrap();
     w.finish();
     assert_eq!(w.done[&id].reused, 1023);
+}
+
+/// 先へ進んだ会話からも、新しい会話が、同じシステムプロンプトを使い回す。
+#[test]
+fn a_new_conversation_starts_after_the_shared_part() {
+    let l = Limits {
+        saved_blocks: [48; 2],
+        ..limits(4096, 16)
+    };
+    for l in [l, linear(l, 4)] {
+        let c = Config {
+            speculation: Speculation::Off,
+            ..Config::default()
+        };
+        let mut w = World::with(l, c, hashed);
+        let mut talk = |own: u32, shared: usize| {
+            let mut prompt: Vec<u32> = (0..1500).map(|i| i % 97).collect();
+            prompt.extend([200 + own; 1200]);
+            let r = Request {
+                shared,
+                ..request(prompt, 4)
+            };
+            let id = w.s.submit(r).unwrap();
+            w.finish();
+            w.done[&id].reused
+        };
+        assert_eq!(talk(0, 1500), 0);
+        assert_eq!(talk(1, 1500), 1500);
+    }
 }
 
 /// 線形 Attention の状態も、同じ書き出しと、会話の続きで使い回す。

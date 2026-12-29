@@ -532,11 +532,22 @@ TEST(Engine, BlocksComeBackFromRam) {
   const auto more = h.run(whole, text(520, 1), {4});
   const uint32_t n = Handle::BLOCKS, g[] = {q.g[0], n + 1, q.g[1], n}, l[] = {q.l[0], n, q.l[1], n + 1};
   Handle::ok(densil_kv_copy(h.e, g, 2, l, 2));
+  // ファイルに残して戻すときのように、中身を取り出し、別の番号の場所へ入れる
+  for (uint32_t part = 0; part < 2; ++part) {
+    void *x, *y;
+    uint64_t nx, ny;
+    Handle::ok(densil_saved_data(h.e, part, n, &x, &nx)), Handle::ok(densil_saved_data(h.e, part, n + 1, &y, &ny));
+    ASSERT_GT(nx, 0u);
+    ASSERT_EQ(nx, ny);
+    std::vector<uint8_t> keep(nx);
+    std::memcpy(keep.data(), x, nx), std::memcpy(x, y, nx), std::memcpy(y, keep.data(), nx);
+    for (const uint32_t bad : {0u, n - 1, n + 2}) EXPECT_EQ(densil_saved_data(h.e, part, bad, &x, &nx), DENSIL_INVALID);
+  }
   // 元の場所は、別の系列が使う
   other.g = {q.g[0], q.g[1], whole.g[0]}, other.l = {q.l[0], q.l[1], whole.l[0]};
   h.run(other, b, {16});
   q.g = {whole.g[0], q.g[0]}, q.l = {q.l[1], whole.l[1]};
-  const uint32_t gb[] = {n + 1, q.g[0], n, q.g[1]}, lb[] = {n, q.l[0], n + 1, q.l[1]};
+  const uint32_t gb[] = {n, q.g[0], n + 1, q.g[1]}, lb[] = {n + 1, q.l[0], n, q.l[1]};
   Handle::ok(densil_kv_copy(h.e, gb, 2, lb, 2));
   EXPECT_TRUE(h.draft({q}, {5}) == want) << "ドラフターの KV も戻る";
   EXPECT_TRUE(equal(h.run(q, text(520, 1), {4}), more));

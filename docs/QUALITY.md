@@ -8,7 +8,7 @@ Densil's output is checked in several different ways.
 |---|---|---|
 | Does the arithmetic follow the specification? | Compare with a reference implementation written directly from [NUMERICS.md](NUMERICS.md) | FFN and activation quantization match bit for bit; attention is within tolerance |
 | Does the result depend on which device does the work? | Change the settings with a real model and compare logit files | Bit-for-bit match |
-| Do speculation, batching or sharing change the result? | Generate replies to the same prompts in different ways | Same tokens |
+| Do speculation, batching or sharing change the result? | Generate replies to the same prompts in different ways | Same tokens ([one exception](#approximation-when-the-reasoning-effort-changes)) |
 | Is the model read and built correctly? | Compare probabilities at each position with llama.cpp using the same weights | Within the tolerance below |
 
 ## Results at a glance
@@ -354,6 +354,34 @@ Replies to eight prompts, 32 tokens each, were compared with running them one at
 | After 1,000 cancellations in between (only 2 compared) | 2 / 2 |
 
 The random number for sampling depends only on the seed and the position. Speculation advances only when a candidate matches the token sampled from the main model's distribution. So speculation does not just keep the distribution the same: with the same seed, the output itself is the same.
+
+## Approximation when the reasoning effort changes
+
+**Changing the reasoning effort or the date partway through a conversation is the one case where the result does not exactly match recomputing everything.** This applies to Muse Glimmer. Densil recomputes only the part around the change and reuses the earlier KV cache after it ([DESIGN.md](DESIGN.md), section 6.6).
+
+The table compares probabilities with a full recomputation, on 4 continuations (3 math problems and a poem) of a conversation of about 3,000 tokens.
+
+| Change | Mean KL | Worst | Same top token |
+|---|---|---|---|
+| Effort from xhigh to low (4 continuations, 240 tokens) | 0.0156 | 0.173 | 95.4% |
+| Effort from low to xhigh, and the date (2 continuations, 120 tokens) | 0.0007 | 0.017 | 98.3% |
+| Date only (1 continuation, 100 tokens) | 0.0019 | 0.018 | 98% |
+| For reference: continuing with the old effort | 0.567 | 4.829 | 72.1% |
+
+The tolerance for mean KL in the llama.cpp comparison is 0.0207. The average is within it, but one of the 4 continuations was at 0.0267.
+
+Reasoning length and correct answers were also compared on math problems with the real server. The requested effort does take effect.
+
+| Effort | Computation | Correct | Mean tokens (reasoning and answer) |
+|---|---|---|---|
+| low | Everything recomputed | 12 / 12 | 192 |
+| low | Joined to an xhigh conversation | 12 / 12 | 200 |
+| xhigh | Everything recomputed | 6 / 6 | 1,373 |
+| xhigh | Joined to a low conversation | 6 / 6 | 1,140 |
+
+These samples are too small to show slight differences. Most of the gap in length at xhigh comes from 3 of the 6 problems.
+
+If neither the effort nor the date changes, this approximation is not used.
 
 ## Constrained output
 

@@ -391,6 +391,7 @@ api! {
     draft = b"densil_draft_run\0": fn(E, *const Draft, u32, *mut u32, *mut f32, *mut u32) -> Status;
     kv_copy = b"densil_kv_copy\0": fn(E, *const u32, u32, *const u32, u32) -> Status;
     state_copy = b"densil_state_copy\0": fn(E, *const u32, u32) -> Status;
+    saved_data = b"densil_saved_data\0": fn(E, u32, u32, *mut *mut c_void, *mut u64) -> Status;
     set_places = b"densil_engine_set_places\0": fn(E, *const u32, u32) -> Status;
     set_igpu_share = b"densil_engine_set_igpu_share\0": fn(E, f32, f32) -> Status;
     info = b"densil_engine_info\0": fn(E, *mut Info) -> Status;

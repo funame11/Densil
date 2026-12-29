@@ -23,6 +23,9 @@ pub struct Serve {
     /// Most tokens to generate per reply when a request doesn't say
     #[arg(short = 'n', long, default_value_t = 4096)]
     max_tokens: u32,
+    /// Most disk space for saved conversations, in GiB. They continue without being read again after a restart. 0 saves nothing
+    #[arg(long, value_name = "GiB", default_value_t = 8)]
+    kv_disk: u64,
     /// Model name to report in the API. Defaults to the file name
     #[arg(long)]
     name: Option<String>,
@@ -45,7 +48,20 @@ pub fn serve(a: Serve) -> Result<()> {
         max_waiting: a.max_waiting,
         ..Config::default()
     };
-    let r = a.open.start(parallel, c)?;
+    let r = a
+        .open
+        .start(parallel, c, a.kv_disk.saturating_mul(1 << 30))?;
+    if let Some(dir) = r.saves_to() {
+        eprintln!(
+            "{}",
+            tr!(
+                "Saving finished conversations in {} (up to {} GiB; --kv-disk 0 turns this off)",
+                "終わった会話を {} に残します({} GiB まで。--kv-disk 0 で残さない)",
+                dir.display(),
+                a.kv_disk
+            )
+        );
+    }
     let stem = a.open.model.file_stem().map(|s| s.to_string_lossy().into());
     let o = densil_server::Options {
         address: SocketAddr::new(a.host, a.port),

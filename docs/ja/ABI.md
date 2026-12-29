@@ -82,7 +82,7 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 - 系列の表の `i` 番目は、位置 `256i` 〜 `256i + 255` を持つブロックの番号。
 - ローカル層の範囲から完全に外れた位置は `DENSIL_NONE` でよい。範囲は、本体とドラフターの `window` の大きいほうで決まる。
 - 複数の系列が同じブロックを読んでよい。書き込む先が共有されていないことは、呼び出し側が保証する。
-- ブロックの番号は、VRAM の `global_blocks`(`local_blocks`)個、RAM の `saved_global_blocks`(`saved_local_blocks`)個の順に続く。`densil_kv_copy` で、ドラフターの KV も含めて中身を写す。組の少なくとも一方は VRAM のブロックにする。RAM のブロックは控えで、計算には直接使えない。1 つずつ、初めて使うときに確保する。
+- ブロックの番号は、VRAM の `global_blocks`(`local_blocks`)個、RAM の `saved_global_blocks`(`saved_local_blocks`)個の順に続く。`densil_kv_copy` で、ドラフターの KV も含めて中身を写す。組の少なくとも一方は VRAM のブロックにする。RAM のブロックは控えで、計算には直接使えない。1 つずつ、初めて使うときに確保する。`densil_saved_data` は、RAM に置いたブロックや状態の中身の場所を返す。ファイルに残すのに使う。中身の並びは、同じモデル、同じドラフター、同じ版の間でだけ通じる。
 
 ## 線形 Attention の状態
 

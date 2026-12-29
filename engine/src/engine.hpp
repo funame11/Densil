@@ -74,6 +74,7 @@ class Engine {
   void draft(const densil_draft* d, uint32_t n, uint32_t* ids, float* scores, uint32_t* depth);
   void kv_copy(const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
   void state_copy(const uint32_t* pairs, uint32_t n);
+  void saved_data(uint32_t part, uint32_t id, void** data, uint64_t* bytes);
 
   void set_places(const uint32_t* places, uint32_t n);
   void set_igpu_share(float gate_up, float down);
@@ -263,6 +264,8 @@ class Engine {
   KvPool global_, local_, draft_kv_;
   StatePool states_;
   std::vector<HostMem> saved_;  // RAM に置く状態。使い始めるまで空
+  size_t saved_block_bytes(int part) const;
+  HostMem& saved_block(int part, uint32_t i);
   std::vector<HostMem> saved_kv_[2];  // RAM に置く、グローバル層とローカル層の KV のブロック。使い始めるまで空
   // 中間特徴 [層 * D][T]、畳み込みの係数、特徴をまとめる行列、候補を絞る行列
   float *feat_ = nullptr, *dyn_ = nullptr, *feat_norm_ = nullptr, *draft_norm_ = nullptr;

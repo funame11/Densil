@@ -10,6 +10,7 @@ use crate::kv::{Kv, Track, common};
 use crate::pressure::Level;
 use crate::small::{Ask, Small};
 use crate::spec::{Branches, Confidence, Grower, Guess, Ngram, Node, Repeat, Scored, path};
+use crate::store::Store;
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use densil_core::{Error, Result, pick, tr};
@@ -18,6 +19,7 @@ use densil_engine::{
     SeqView, Step, Token,
 };
 use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -33,6 +35,11 @@ pub struct Params {
 pub struct Request {
     pub prompt: Vec<u32>,
     pub params: Params,
+    /// `prompt` のうち、前と変わっていても、後ろの計算を使い続けてよい範囲(推論の深さなどの、短い指定)。
+    /// 詳しくは [`Kv::plan_join`]。
+    pub loose: Vec<Range<usize>>,
+    /// システムプロンプトとツールの長さ。別の会話でも同じになりやすい。分からなければ 0。
+    pub shared: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,6 +137,8 @@ struct Job {
     /// 入力と、生成したトークン。
     tokens: Vec<u32>,
     prompt: usize,
+    loose: Vec<Range<usize>>,
+    shared: usize,
     reused: Option<usize>,
     generated: u32,
     params: Params,
@@ -296,6 +305,30 @@ impl Scheduler {
     pub fn kv_used(&self) -> (usize, usize) {
         self.kv.used()
     }
+    /// 残した KV をファイルにも書く。[`Kv::attach`] と同じ。
+    pub fn attach(
+        &mut self,
+        b: &mut dyn Backend,
+        open: impl FnOnce([u64; 3], Limits) -> Result<Option<Store>>,
+    ) -> Result<bool> {
+        self.kv.attach(b, open)
+    }
+    /// 残した KV のうち、まだ書いていないものを 1 つファイルに書く。まだあれば `true`。
+    pub fn keep(&mut self, b: &mut dyn Backend) -> Result<bool> {
+        self.kv.keep(b)
+    }
+    /// KV をファイルに残しているか。
+    pub fn saving(&self) -> bool {
+        self.kv.saving()
+    }
+    /// ファイルを使うのをやめる。
+    pub fn detach(&mut self) {
+        self.kv.detach();
+    }
+    /// ファイルに残してあるバイト数。
+    pub fn stored(&self) -> u64 {
+        self.kv.stored()
+    }
     /// 残してある過去の系列を捨て、次のリクエストを初めから計算させる。
     pub fn forget(&mut self) {
         self.kv.clear();
@@ -356,6 +389,8 @@ impl Scheduler {
             id,
             prompt: r.prompt.len(),
             tokens: r.prompt,
+            loose: r.loose,
+            shared: r.shared,
             reused: None,
             generated: 0,
             params: r.params,
@@ -390,6 +425,11 @@ impl Scheduler {
         self.reap(b, &mut events)?;
         self.preempt(b)?;
         self.admit(b)?;
+        for a in &mut self.active {
+            let j = &mut a.job;
+            let n = self.kv.join(&mut a.track, &j.tokens, &j.loose, b)?;
+            j.reused = j.reused.map(|r| (r + n).min(j.prompt));
+        }
         if self.active.is_empty() {
             return Ok(events);
         }
@@ -524,13 +564,17 @@ impl Scheduler {
             } else {
                 &[]
             };
-            let track = match self.kv.open(known, tracks, b) {
+            let mut track = match self.kv.open(known, tracks, b) {
                 Ok(t) => t,
                 Err(e) => {
                     self.waiting.push_front(job);
                     return Err(e);
                 }
             };
+            if self.config.reuse {
+                self.kv.anchor(&mut track, &job.tokens, job.shared);
+                self.kv.plan_join(&mut track, &job.tokens, &job.loose);
+            }
             job.reused.get_or_insert(track.len().min(job.prompt));
             self.active.push(Active { job, track });
         }

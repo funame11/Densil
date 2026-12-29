@@ -6,11 +6,13 @@ use crate::App;
 use crate::output::Assembler;
 use densil_core::{Error, Result, pick, tr};
 use densil_engine::Sampling;
+use densil_sched::kv::common;
 use densil_sched::{Constraint, Params, Request};
-use densil_text::Style;
 use densil_text::grammar::{Choice, Format, Function, Rules};
+use densil_text::{ChatTemplate, Style};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::ops::Range;
 
 /// 数秒かかる処理を含まない、共通の指定。
 #[derive(Debug, Default, Deserialize)]
@@ -154,6 +156,8 @@ impl Common {
         let left = (context - n) as u32;
         let asked = self.max_completion_tokens.or(self.max_tokens);
         Ok(Request {
+            loose: Vec::new(),
+            shared: 0,
             prompt,
             params: Params {
                 max_tokens: asked.unwrap_or(app.max_tokens).min(left),
@@ -320,6 +324,65 @@ fn choice(v: Option<&Value>) -> Result<Choice> {
     }
 }
 
+/// システムプロンプトとツールと、短い質問だけの会話を展開する。`change` は、値を変える変数。
+fn head(
+    app: &App,
+    chat: &ChatTemplate,
+    messages: &Value,
+    tools: Option<&Value>,
+    extra: &Map<String, Value>,
+    change: Option<(&str, String)>,
+) -> Option<Vec<u32>> {
+    let system = |m: &&Value| m["role"] == "system" || m["role"] == "developer";
+    let user = json!({"role": "user", "content": "-"});
+    let first = messages.get(0).filter(system).into_iter();
+    let head: Value = first.chain([&user]).cloned().collect();
+    let mut extra = extra.clone();
+    extra.extend(change.map(|(k, v)| (k.to_owned(), v.into())));
+    let text = chat.render(&head, tools, &extra).ok()?;
+    app.tokenizer.encode(&text).ok()
+}
+
+/// 入力のうち、推論の深さと日付を書いた場所。テンプレートが会話の始めに書くので、変わると後ろの計算をすべて
+/// やり直すことになるが、短く、中身も後ろの文章とは関係がない。値だけを変えて展開し、違うところを探す。
+fn loose(
+    base: &[u32],
+    prompt: &[u32],
+    extra: &Map<String, Value>,
+    head: impl Fn(Option<(&str, String)>) -> Option<Vec<u32>>,
+) -> Vec<Range<usize>> {
+    /// 1 つの指定の長さの上限。文章ごと変わるテンプレートでは使わない。
+    const MOST: usize = 12;
+    let effort = extra.get("reasoning_effort").and_then(Value::as_str);
+    let other = if effort == Some("low") {
+        "medium"
+    } else {
+        "low"
+    };
+    let date = match extra.get("current_date") {
+        Some(d) => d.as_str().map(str::to_owned),
+        None => Some(densil_text::chat::today()),
+    };
+    // どの桁も違う日付にする
+    let next = |c: char| {
+        c.to_digit(10)
+            .map_or(c, |d| char::from(b'0' + (d as u8 + 1) % 10))
+    };
+    let date = date.map(|d| ("current_date", d.chars().map(next).collect()));
+    let changes = [Some(("reasoning_effort", other.to_owned())), date];
+    let find = |change: (&str, String)| {
+        let new = head(Some(change))?;
+        let start = common(base, &new);
+        let after = base.iter().rev().zip(new.iter().rev());
+        let end = base.len() - after.take_while(|(a, b)| a == b).count();
+        let same = new.len() == base.len() && end > start && end - start <= MOST;
+        (same && prompt.starts_with(&base[..end])).then_some(start..end)
+    };
+    let mut all: Vec<_> = changes.into_iter().flatten().filter_map(find).collect();
+    all.sort_by_key(|r| r.start);
+    all
+}
+
 /// `/v1/chat/completions`。文法の準備を含むので、非同期の処理の外で呼ぶ。
 pub fn chat(app: &App, body: Value) -> Result<Order> {
     let mut c = read(body)?;
@@ -351,7 +414,12 @@ pub fn chat(app: &App, body: Value) -> Result<Order> {
     let tools = c.rest.get("tools").filter(|_| !rules.functions.is_empty());
     let text = chat.render(&messages, tools, &extra)?;
     rules.style = Style::of(&app.tokenizer, &text);
-    let request = c.request(app, app.tokenizer.encode(&text)?)?;
+    let mut request = c.request(app, app.tokenizer.encode(&text)?)?;
+    let head = |change: Option<(&str, String)>| head(app, chat, &messages, tools, &extra, change);
+    if let Some(base) = head(None) {
+        request.shared = common(&base, &request.prompt);
+        request.loose = loose(&base, &request.prompt, &extra, head);
+    }
     let constraint =
         match rules.needed() || matches!(rules.choice, Choice::Required | Choice::Function(_)) {
             true => Some(Box::new(app.grammars()?.compile(&rules)?) as Box<dyn Constraint>),

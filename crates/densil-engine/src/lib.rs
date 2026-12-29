@@ -138,6 +138,14 @@ impl Limits {
     }
 }
 
+/// RAM に残せるもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Global,
+    Local,
+    State,
+}
+
 /// 別のスレッドから、計算中のステップをやめさせる。
 pub trait Interrupt: Send + Sync {
     /// 計算中のステップがなければ何もしない。
@@ -165,6 +173,9 @@ pub trait Backend {
     fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()>;
     /// (元, 先) の順に、線形 Attention の状態を写す。元が [`NONE`] なら、先を系列の初めの状態にする。
     fn copy_states(&mut self, pairs: &[[u32; 2]]) -> Result<()>;
+    /// RAM に置いたブロックか状態の中身。番号は、写すときと同じ。ファイルに残して、後で戻すのに使う。
+    /// そのモデルにない部分では空になる。
+    fn saved(&mut self, part: Part, id: u32) -> Result<&mut [u8]>;
     /// FFN の担当を変える。値は `densil_plan::Place` と同じ。
     fn set_places(&mut self, places: &[u32]) -> Result<()>;
     fn interrupter(&self) -> Arc<dyn Interrupt>;

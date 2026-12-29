@@ -245,7 +245,7 @@ fn now() -> u64 {
 }
 
 /// 今日の日付(UTC)。`YYYY-MM-DD`。
-fn today() -> String {
+pub fn today() -> String {
     date(now() / 86400)
 }
 

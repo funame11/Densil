@@ -5,10 +5,11 @@
 //! そこまでのトークン列そのものを持ち、KV の列と一致するかを確かめる。
 
 use crate::{
-    Backend, Commit, Draft, DraftLimits, Interrupt, KV_BLOCK, Lattice, Limits, NONE, Output, Read,
-    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_read, check_states,
+    Backend, Commit, Draft, DraftLimits, Interrupt, KV_BLOCK, Lattice, Limits, NONE, Output, Part,
+    Read, SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_read, check_states,
 };
 use densil_core::{Error, Result, pick, tr};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -28,6 +29,8 @@ pub struct MockBackend {
     local: Vec<Block>,
     /// 状態の番号ごとの、それまでに進めたトークン列。`None` は、まだ使っていない領域。
     states: Vec<Option<Vec<u32>>>,
+    /// RAM に置いたものの、バイト列での中身。
+    saved: HashMap<(Part, u32), Vec<u8>>,
     pending: Option<Pending>,
     /// 直前に終わったステップの (番号, 位置とトークンと親)。
     done: Option<(Ticket, Vec<[u32; 3]>)>,
@@ -81,6 +84,12 @@ pub fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// バイト列から戻した、1 つの位置の中身。
+fn cell(b: &[u8]) -> Option<(u32, u32)> {
+    let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("4 bytes"));
+    (word(0) != NONE).then(|| (word(0), word(4)))
+}
+
 impl MockBackend {
     pub fn new(limits: Limits, model: Model, clock: Clock) -> Self {
         let blocks = |n: u32| vec![vec![None; KV_BLOCK as usize]; n as usize];
@@ -94,6 +103,7 @@ impl MockBackend {
                 0 => Vec::new(),
                 n => vec![None; (n + limits.saved_states) as usize],
             },
+            saved: HashMap::new(),
             pending: None,
             done: None,
             next: 1,
@@ -269,9 +279,10 @@ impl Backend for MockBackend {
         }
         for w in &written {
             w.kv.iter().for_each(|&(p, _, b)| self.put(p, b, None));
-            w.states
-                .iter()
-                .for_each(|&(s, _)| self.states[s as usize] = None);
+            for &(s, _) in &w.states {
+                self.states[s as usize] = None;
+                self.saved.remove(&(Part::State, s));
+            }
         }
         let choices = read.picks.iter();
         let choices = choices.map(|p| (self.choose(&all[p.token as usize], &p.sampling), p.mask));
@@ -395,6 +406,7 @@ impl Backend for MockBackend {
                     state.push(id);
                     if let Some(s) = c.save.filter(|s| s.at as usize == i + 1) {
                         self.states[s.to as usize] = Some(state.clone());
+                        self.saved.remove(&(Part::State, s.to));
                     }
                 }
             }
@@ -452,9 +464,9 @@ impl Backend for MockBackend {
 
     fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()> {
         let l = self.limits;
-        for (pool, pairs, vram) in [
-            (&mut self.global, global, l.global_blocks),
-            (&mut self.local, local, l.local_blocks),
+        for (part, pool, pairs, vram) in [
+            (Part::Global, &mut self.global, global, l.global_blocks),
+            (Part::Local, &mut self.local, local, l.local_blocks),
         ] {
             for &[from, to] in pairs {
                 if from.max(to) as usize >= pool.len() || from.min(to) >= vram {
@@ -463,7 +475,12 @@ impl Backend for MockBackend {
                         "写すブロックの番号",
                     )));
                 }
+                // RAM の中身は、ファイルから戻したものかもしれない
+                if let Some(b) = self.saved.get(&(part, from)) {
+                    pool[from as usize] = b.chunks(8).map(cell).collect();
+                }
                 pool[to as usize] = pool[from as usize].clone();
+                self.saved.remove(&(part, to));
             }
         }
         Ok(())
@@ -472,12 +489,59 @@ impl Backend for MockBackend {
     fn copy_states(&mut self, pairs: &[[u32; 2]]) -> Result<()> {
         check_states(pairs, self.limits)?;
         for &[from, to] in pairs {
+            if let Some(b) = self.saved.get(&(Part::State, from)) {
+                let word = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes"));
+                let n = word(&b[..4]) as usize;
+                self.states[from as usize] = Some(b[4..].chunks(4).take(n).map(word).collect());
+            }
+            self.saved.remove(&(Part::State, to));
             self.states[to as usize] = match from {
                 NONE => Some(Vec::new()),
                 f => self.states[f as usize].clone(),
             };
         }
         Ok(())
+    }
+
+    fn saved(&mut self, part: Part, id: u32) -> Result<&mut [u8]> {
+        let l = self.limits;
+        let (vram, n) = match part {
+            Part::Global => (l.global_blocks, self.global.len()),
+            Part::Local => (l.local_blocks, self.local.len()),
+            Part::State => (l.states, self.states.len()),
+        };
+        if id < vram || id as usize >= n {
+            return Err(Error::invalid(pick(
+                "number of the data kept in RAM",
+                "RAM に残したデータの番号",
+            )));
+        }
+        // 確かめられるように、中身をバイト列に直す。長さは、番号によらず同じにする
+        let bytes = || match part {
+            Part::State => {
+                let t = self.states[id as usize].as_deref().unwrap_or(&[]);
+                let mut b: Vec<u8> = [t.len() as u32]
+                    .iter()
+                    .chain(t)
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect();
+                b.resize(4 + 4 * l.context as usize, 0);
+                b
+            }
+            _ => {
+                let pool = if part == Part::Global {
+                    &self.global
+                } else {
+                    &self.local
+                };
+                let cells = pool[id as usize].iter();
+                let pair = |c: &Option<(u32, u32)>| c.map_or([NONE; 2], |(p, t)| [p, t]);
+                cells.flat_map(pair).flat_map(u32::to_le_bytes).collect()
+            }
+        };
+        let old = self.saved.remove(&(part, id));
+        let b = old.unwrap_or_else(bytes);
+        Ok(self.saved.entry((part, id)).or_insert(b))
     }
 
     fn set_places(&mut self, places: &[u32]) -> Result<()> {

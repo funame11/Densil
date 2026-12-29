@@ -73,6 +73,8 @@ fn main() -> Result<()> {
                 let chat = r.chat.as_ref().ok_or_else(|| bad("テンプレート"))?;
                 let prompt = r.tokenizer.encode(&chat.render(&message, None, &extra)?)?;
                 let q = Request {
+                    loose: Vec::new(),
+                    shared: 0,
                     prompt,
                     params: Params {
                         max_tokens: n,

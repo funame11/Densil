@@ -349,6 +349,12 @@ DENSIL_API densil_status densil_kv_copy(densil_engine* e, const uint32_t* global
 // 元が DENSIL_NONE なら、先を系列の初めの状態にする。
 DENSIL_API densil_status densil_state_copy(densil_engine* e, const uint32_t* pairs, uint32_t n);
 
+// RAM に置いたブロックか状態の、中身の場所と大きさ。読み書きしてよい。ファイルに残して、後で戻すのに使う。
+// part は 0 がグローバル層、1 がローカル層、2 が線形 Attention の状態。番号は、写すときと同じ(RAM の分だけ)。
+// 場所は、エンジンを捨てるまで変わらない。中身の並びは、同じモデル、同じドラフター、同じ版の間でだけ同じ。
+// そのモデルにない部分では、大きさが 0 になる。
+DENSIL_API densil_status densil_saved_data(densil_engine* e, uint32_t part, uint32_t id, void** data, uint64_t* bytes);
+
 // FFN の担当を変える。常駐以外へは、copies に含めた場所にだけ移せる。
 DENSIL_API densil_status densil_engine_set_places(densil_engine* e, const uint32_t* places, uint32_t n);
 // 内蔵 GPU が受け持つ行の割合を固定する(0〜1)。負の値で自動調整に戻す。
