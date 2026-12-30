@@ -2,7 +2,9 @@
 
 # Changelog
 
-## Unreleased
+## 0.2.3 (2026-12-30)
+
+Tool calls work better with Muse Glimmer, and short chats stay fast with a large context limit. Models set up with 0.2.0 or later keep working as they are. Conversations saved to disk by 0.2.2 are read again once.
 
 - **Muse Glimmer can reason again when a tool name starts with "s".** With a tool such as `search_files`, it was kept from starting its reasoning and answered right away. Replies now take longer when it reasons; use `reasoning_effort` to limit that.
 - **Tool calls and JSON output are no longer slow in the background on Windows.** When Densil was not started from the app in use, for example by another program, Windows held back the work that checks the output format. Replies with tools now take about as long as when Densil runs in the foreground (4.3 seconds instead of 7.0 for a 70-token reply). The replies do not change.
