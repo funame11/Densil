@@ -255,6 +255,8 @@ pub struct Rules {
     pub choice: Choice,
     /// 1 回の応答で、続けて複数を呼んでよいか。
     pub parallel: bool,
+    /// 推論をさせない。[`Style::Messages`] だけで使う。ほかの書式では、テンプレートが推論を閉じる。
+    pub quiet: bool,
     pub style: Style,
 }
 
@@ -386,7 +388,7 @@ pub(crate) fn attribute(s: &str) -> String {
 impl Rules {
     /// 制約が要らなければ `false`。
     pub fn needed(&self) -> bool {
-        self.format != Format::Text || !self.functions.is_empty()
+        self.format != Format::Text || !self.functions.is_empty() || self.quiet
     }
 
     /// 応答全体の文法(Lark)。`id` は、制御トークンの番号を返す。
@@ -482,19 +484,35 @@ impl Rules {
             self.calls(&calls, syntax, id, &mut g)?;
             return Ok(g);
         }
-        line("private: \" to=\" (\"self\" | \"commentary\") <|message|> TEXT".into());
+        // 宛先は、` to=` も含めて 1 つの字句にする。分けると、名前が s で始まるツールがあるときに
+        // ` to=s` がそのツールの途中とだけ読まれ、`self` を書けない
+        let mut apart = Vec::new();
+        if !self.quiet {
+            apart.push("\" to=self\"");
+        }
+        if !self.quiet || !calls.is_empty() {
+            apart.push("\" to=commentary\"");
+        }
+        let private = !apart.is_empty();
+        if private {
+            line(format!("private: ({}) <|message|> TEXT", apart.join(" | ")));
+        }
         let answer = "\" to=user\" <|message|> answer";
         let last = match (calls.is_empty(), forced) {
             (true, _) => answer.into(),
             (_, true) => "call".into(),
             _ => format!("{answer} | call"),
         };
-        line(format!(
-            "before: {}",
-            if again { "private | call" } else { "private" }
-        ));
         line(format!("last: {last}"));
-        line("start: (before <|eom|> <|start|> \"assistant\")* last".into());
+        if private {
+            line(format!(
+                "before: {}",
+                if again { "private | call" } else { "private" }
+            ));
+            line("start: (before <|eom|> <|start|> \"assistant\")* last".into());
+        } else {
+            line("start: last".into());
+        }
         if let (Some(syntax), false) = (syntax, calls.is_empty()) {
             self.calls(&calls, syntax, id, &mut g)?;
         }
@@ -1117,6 +1135,68 @@ mod tests {
         for t in bad {
             assert!(check(&s, &r, &t).is_err(), "{t}");
         }
+    }
+
+    /// ツールの名前が何で始まっていても、推論、途中経過、答えの宛先を書ける。
+    #[test]
+    fn tool_names_do_not_hide_the_other_recipients() {
+        let s = setup();
+        let next = "<|eom|><|start|>assistant";
+        let names = ('a'..='z').map(String::from);
+        let more = [
+            "search",
+            "selfie",
+            "sel",
+            "commentary_add",
+            "comment",
+            "users",
+            "use",
+        ];
+        for name in names.chain(more.map(String::from)) {
+            let r = Rules {
+                functions: vec![Function {
+                    name: name.clone(),
+                    parameters: Value::Null,
+                }],
+                parallel: true,
+                ..Rules::default()
+            };
+            let call = call(&name, &[]);
+            for t in [
+                format!(" to=self<|message|>考え中{next}{call}"),
+                format!(" to=commentary<|message|>調べます{next}{call}"),
+                format!(" to=self<|message|>考え中{next} to=user<|message|>はい"),
+            ] {
+                check(&s, &r, &t).unwrap_or_else(|i| panic!("{i}: {t}"));
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_leaves_out_the_reasoning() {
+        let s = setup();
+        let next = "<|eom|><|start|>assistant";
+        let think = format!(" to=self<|message|>考え中{next} to=user<|message|>はい");
+        let say = format!(" to=commentary<|message|>調べます{next}");
+        let answer = " to=user<|message|>はい";
+        let quiet = |r: Rules| Rules { quiet: true, ..r };
+        let plain = quiet(Rules::default());
+        assert!(plain.needed());
+        check(&s, &plain, answer).unwrap();
+        assert!(check(&s, &plain, &think).is_err());
+        assert!(check(&s, &plain, &format!("{say}{answer}")).is_err());
+        // ツールを使えるなら、呼ぶ前の説明は残す
+        let r = quiet(tools(Choice::Auto, true));
+        let now = call("now", &[]);
+        for t in [
+            answer,
+            &now,
+            &format!("{say}{now}"),
+            &format!("{now}{next}{answer}"),
+        ] {
+            check(&s, &r, t).unwrap_or_else(|i| panic!("{i}: {t}"));
+        }
+        assert!(check(&s, &r, &think).is_err());
     }
 
     /// 同じ決まりを、本文の最後に呼び出しを並べる書式で確かめる。

@@ -381,6 +381,44 @@ fn stops_even_while_answering() {
     assert!(t.elapsed() < GRACE * 3);
 }
 
+/// テンプレートが受け付けない弱い指定を読み替え、`none` では推論を書かせない。
+#[test]
+fn weak_efforts_work_with_a_template_that_refuses_them() {
+    let source = "{% if reasoning_effort not in ['low', 'high'] %}{{ raise_exception('bad') }}{% endif %}\
+        {{ reasoning_effort }}{{ messages[-1].content }}<|go|>";
+    let (_m, app, _from) = parts(source, 0, 1, None);
+    let order = |more: Value| {
+        let mut b = json!({"messages": [{"role": "user", "content": "hi"}]});
+        b.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        api::chat(&app, b)
+    };
+    let low = order(json!({"reasoning_effort": "low"})).unwrap();
+    assert!(low.constraint.is_none());
+    for more in [
+        json!({"reasoning_effort": "minimal"}),
+        json!({"reasoning_effort": "none"}),
+        json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+    ] {
+        let o = order(more.clone()).unwrap();
+        assert_eq!(o.request.prompt, low.request.prompt);
+        assert_eq!(
+            o.constraint.is_some(),
+            !more.to_string().contains("minimal")
+        );
+        let Some(mut c) = o.constraint else { continue };
+        let mut write = |s: &str| {
+            let ids = tokenizer().encode(s).unwrap();
+            ids.into_iter().all(|t| c.push(t).unwrap())
+        };
+        assert!(write(" to="));
+        assert!(!write("self"));
+        assert!(write("user<|message|>hi"));
+    }
+    assert!(order(json!({"reasoning_effort": "other"})).is_err());
+}
+
 /// 会話の始めに書く、推論の深さと日付の場所を見つける。
 #[test]
 fn finds_the_settings_written_before_the_conversation() {

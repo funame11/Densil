@@ -50,8 +50,8 @@ print(r.choices[0].message.content)
 | `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 | Gemma 4 |
 |---|---|---|---|
 | Not set | The model's default | The model's default | No reasoning |
-| `none` | Passed to the template | No reasoning | No reasoning |
-| `minimal` | Passed to the template | Same as `low` | Reasons |
+| `none` | No reasoning | No reasoning | No reasoning |
+| `minimal` | Same as `low` | Same as `low` | Reasons |
 | `low`, `medium`, `xhigh` | Supported | Supported | Reasons (all the same) |
 | `high` | Supported | Same as `xhigh` | Reasons |
 

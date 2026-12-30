@@ -50,8 +50,8 @@ print(r.choices[0].message.content)
 | `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 | Gemma 4 |
 |---|---|---|---|
 | 指定なし | モデルの既定 | モデルの既定 | 推論をしない |
-| `none` | テンプレートに渡す | 推論をしない | 推論をしない |
-| `minimal` | テンプレートに渡す | `low` と同じ | 推論する |
+| `none` | 推論をしない | 推論をしない | 推論をしない |
+| `minimal` | `low` と同じ | `low` と同じ | 推論する |
 | `low`、`medium`、`xhigh` | 使える | 使える | 推論する(どれも同じ) |
 | `high` | 使える | `xhigh` と同じ | 推論する |
 

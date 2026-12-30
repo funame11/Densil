@@ -10,6 +10,7 @@ mod model;
 mod open;
 mod report;
 mod serve;
+mod speed;
 mod top;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -51,6 +52,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    speed::full();
     language::start();
     let r = run(parse(std::env::args_os()));
     match r {

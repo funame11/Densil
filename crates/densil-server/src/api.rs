@@ -392,6 +392,7 @@ pub fn chat(app: &App, body: Value) -> Result<Order> {
         functions: functions(c.rest.get("tools"))?,
         choice: choice(c.rest.get("tool_choice"))?,
         parallel: c.rest.get("parallel_tool_calls") != Some(&Value::Bool(false)),
+        quiet: false,
         style: Style::default(),
     };
     let chat = app.chat.as_ref().ok_or_else(|| {
@@ -410,6 +411,14 @@ pub fn chat(app: &App, body: Value) -> Result<Order> {
     if let Format::JsonSchema(s) = &rules.format {
         let v = json!({"type": "json_schema", "json_schema": {"schema": s}});
         extra.insert("response_format".into(), v);
+    }
+    // Muse Glimmer のテンプレートは、`low` より弱い指定を断る。推論をしない指定は、文法で守らせる
+    if app.tokenizer.id("<|message|>").is_some()
+        && let Some(e) = extra.get_mut("reasoning_effort")
+        && (e == "none" || e == "minimal")
+    {
+        rules.quiet = e == "none";
+        *e = "low".into();
     }
     let tools = c.rest.get("tools").filter(|_| !rules.functions.is_empty());
     let text = chat.render(&messages, tools, &extra)?;
