@@ -32,6 +32,8 @@ pub struct NativeConfig {
     pub max_picks: u32,
     pub max_seqs: u32,
     pub global_blocks: u32,
+    /// 始めに VRAM を割り当てる、グローバル層のブロックの数。`global_blocks` と同じなら、実行中に変えられない。
+    pub open_blocks: u32,
     pub local_blocks: u32,
     /// 0 なら自動。
     pub threads: u32,
@@ -420,7 +422,11 @@ impl Native {
             max_read: c.max_read,
             saved_global_blocks: c.saved_blocks[0],
             saved_local_blocks: c.saved_blocks[1],
-            reserved: 0,
+            open_blocks: if c.open_blocks < c.global_blocks {
+                c.open_blocks
+            } else {
+                0
+            },
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
         let limits = Limits {
@@ -431,6 +437,7 @@ impl Native {
             max_picks: c.max_picks,
             max_seqs: c.max_seqs,
             global_blocks: c.global_blocks,
+            open_blocks: c.open_blocks,
             local_blocks: c.local_blocks,
             saved_blocks: c.saved_blocks,
             window: windows.chain(d.map(|d| d.window)).max().unwrap_or(0),
@@ -753,6 +760,12 @@ impl Backend for Native {
     fn set_places(&mut self, places: &[u32]) -> Result<()> {
         // SAFETY: 数はエンジンが確かめる。
         self.ok(unsafe { (self.h.api.set_places)(self.h.e, places.as_ptr(), places.len() as u32) })
+    }
+
+    fn set_kv_blocks(&mut self, n: u32) -> Result<()> {
+        // SAFETY: e は有効。数はエンジンが確かめる。
+        self.ok(unsafe { (self.h.api.set_kv_blocks)(self.h.e, n) })?;
+        Ok(())
     }
 
     fn interrupter(&self) -> Arc<dyn Interrupt> {

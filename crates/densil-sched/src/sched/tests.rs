@@ -16,6 +16,7 @@ fn limits(context: u32, blocks: u32) -> Limits {
         max_picks: 32,
         max_seqs: 8,
         global_blocks: blocks,
+        open_blocks: blocks,
         local_blocks: blocks,
         window: 300,
         states: 0,
@@ -96,6 +97,43 @@ impl World {
         if let Some(s) = &self.s.small {
             s.audit();
         }
+    }
+    /// KV が短い間は、`open` の最初の数だけを使い、伸びたら FFN の層を 1 つずつ譲らせる。
+    fn lend(&mut self, open: &[u32], keeps_all: bool) {
+        use densil_plan::{Budget, Calibration, Ffn, Place, Sizes, layout::Growing};
+        let s = Sizes {
+            ffn: vec![
+                Ffn {
+                    native: 200_000_000,
+                    ram: 200_000_000,
+                    same: true
+                };
+                20
+            ],
+            attn_layer: 40_000_000,
+            attn_total: 800_000_000,
+            head: 700_000_000,
+            embedding: 700_000_000,
+            draft: 0,
+            kv: 200_000_000,
+            work: 60_000_000,
+            state: 0,
+            block: [0; 2],
+            blocks: [0; 2],
+            growing: Growing::default(),
+        };
+        let b = Budget {
+            vram: 4_000_000_000,
+            ram: 20_000_000_000,
+        };
+        let cal = Calibration::example();
+        let mut p = densil_plan::plan(&s, b, densil_plan::Request::default(), &cal).unwrap();
+        let resident = (0..20).filter(|&l| p.layers[l] == Place::Resident);
+        p.lent = resident.take(open.len() - 1).collect();
+        assert_eq!(p.lent.len(), open.len() - 1);
+        p.open_blocks = open.to_vec();
+        p.keeps_all = keeps_all;
+        self.s.tuner = Some(Tuner::new(&cal, &p, &s, None));
     }
     /// 4 回に 3 回ほど本体と同じ答えを出す、小型モデルを付ける。
     fn add_small(&mut self, l: Limits) {
@@ -220,12 +258,19 @@ proptest! {
         levels in prop::collection::vec((0usize..6, 0usize..5), 0..4),
         saved in prop::sample::select(vec![None, Some(0u32), Some(1), Some(4)]),
         small in prop::sample::select(vec![None, Some((640u32, false)), Some((300, false)), Some((640, true))]),
+        lend in prop::sample::select(vec![None, Some((0u32, false)), Some((20, false)), Some((20, true))]),
     ) {
         const CONTEXT: usize = 640;
         let c = Config { max_active: active, speculation, ..Config::default() };
         let l = limits(CONTEXT as u32, 14);
         let l = saved.map_or(l, |n| linear(l, n));
+        let l = lend.map_or(l, |(ram, _)| Limits { open_blocks: 3, saved_blocks: [ram; 2], ..l });
         let mut w = World::with(l, c, hashed);
+        if let Some((_, keeps_all)) = lend {
+            w.lend(&[3, 5, 9, 14], keeps_all);
+            // すぐに戻させて、行き来を増やす
+            w.s.tuner.as_mut().unwrap().set_patience(0.0);
+        }
         if let Some((context, stateful)) = small {
             let l = Limits { draft: None, ..limits(context, 14) };
             w.add_small(if stateful { linear(l, 0) } else { l });
@@ -263,6 +308,81 @@ proptest! {
         w.s.forget();
         prop_assert_eq!(w.s.kv_used(), (0, 0));
     }
+}
+
+/// 長い会話が来たら層を譲り、短い会話が続いたら戻す。長い会話の KV は、戻した後も使い回せる。
+#[test]
+fn the_cache_grows_for_a_long_talk_and_gives_the_vram_back() {
+    let l = Limits {
+        open_blocks: 14,
+        saved_blocks: [48; 2],
+        ..limits(8192, 32)
+    };
+    let c = Config {
+        speculation: Speculation::Off,
+        ..Config::default()
+    };
+    let resident = |w: &World| {
+        let places = w.s.tuner.as_ref().unwrap().places();
+        let n = places.iter().filter(|&&p| p as u32 == 0).count();
+        // 計算エンジンにも伝わっている
+        if !w.b.places.is_empty() {
+            assert_eq!(w.b.places.iter().filter(|&&p| p == 0).count(), n);
+        }
+        n
+    };
+    let mut w = World::with(l, c, hashed);
+    w.lend(&[14, 20, 32], true);
+    let full = resident(&w);
+    let run = |w: &mut World, prompt: Vec<u32>, n: u32| {
+        let r = request(prompt, n);
+        let want = expected(&r, 8192, None).0;
+        let id = w.s.submit(r).unwrap();
+        w.finish();
+        assert_eq!(w.out[&id], want);
+        (w.done[&id].reused, want)
+    };
+    run(&mut w, vec![7; 500], 4);
+    assert_eq!((w.b.open, resident(&w)), (14, full));
+    let long: Vec<u32> = (0..6000).map(|i| i % 97).collect();
+    let (_, out) = run(&mut w, long.clone(), 4);
+    assert_eq!((w.b.open, resident(&w)), (32, full - 2));
+    // 1 回の短い返答では戻さない
+    run(&mut w, vec![8; 500], 2);
+    assert_eq!(w.b.open, 32);
+    run(&mut w, vec![9; 500], 300);
+    assert_eq!((w.b.open, resident(&w)), (14, full));
+    // 短い会話も捨てていない
+    assert_eq!(run(&mut w, vec![7; 500], 4).0, 499);
+    let next = [&long[..], &out, &[5; 9]].concat();
+    let (reused, _) = run(&mut w, next, 4);
+    assert_eq!((reused, w.b.open), (6003, 32));
+}
+
+/// 譲ってもらうはずの VRAM を、ほかのアプリが使ってしまっても、いまある分で足りる間は続ける。
+#[test]
+fn a_failed_growth_is_tried_again() {
+    let l = Limits {
+        open_blocks: 4,
+        ..limits(4096, 16)
+    };
+    let c = Config {
+        speculation: Speculation::Off,
+        ..Config::default()
+    };
+    let mut w = World::with(l, c, hashed);
+    w.lend(&[4, 16], true);
+    w.b.most = 4;
+    let r = request(vec![3; 900], 200);
+    let want = expected(&r, 4096, None).0;
+    let id = w.s.submit(r).unwrap();
+    for _ in 0..40 {
+        w.step();
+    }
+    assert_eq!(w.b.open, 4);
+    w.b.most = 16;
+    w.finish();
+    assert_eq!((w.b.open, &w.out[&id]), (16, &want));
 }
 
 #[test]

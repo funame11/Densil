@@ -130,6 +130,7 @@ mod tests {
             state: 0,
             block: [0; 2],
             blocks: [0; 2],
+            growing: crate::layout::Growing::default(),
         }
     }
 

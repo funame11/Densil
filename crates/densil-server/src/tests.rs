@@ -107,6 +107,7 @@ fn parts(
         max_picks: 32,
         max_seqs: 8,
         global_blocks: 64,
+        open_blocks: 64,
         local_blocks: 64,
         window: 300,
         states: 0,

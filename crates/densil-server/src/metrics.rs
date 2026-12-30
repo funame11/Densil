@@ -45,6 +45,11 @@ impl Snapshot {
             .filter(|(_, p)| **p == Place::Resident)
             .map(|(f, _)| f.native)
             .sum();
+        // 会話が伸びて増えた分の KV
+        let grown = p.open_blocks.first().map_or(0, |&n| {
+            let g = &r.prepared.sizes.growing;
+            g.bytes(r.sched.kv_open()).saturating_sub(g.bytes(n))
+        });
         Ok(Self {
             stats: r.engine_stats()?,
             counters: r.sched.counters(),
@@ -57,7 +62,7 @@ impl Snapshot {
             ],
             pcie_peak: r.pcie_peak,
             rho: p.rho,
-            tiers: [v.kv_and_work + v.ring, v.draft, v.tier2, resident],
+            tiers: [v.kv_and_work + v.ring + grown, v.draft, v.tier2, resident],
             layers,
         })
     }

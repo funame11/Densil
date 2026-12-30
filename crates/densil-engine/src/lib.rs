@@ -118,6 +118,8 @@ pub struct Limits {
     pub max_picks: u32,
     pub max_seqs: u32,
     pub global_blocks: u32,
+    /// `global_blocks` のうち、始めから使える数。残りは [`Backend::set_kv_blocks`] で後から増やす。
+    pub open_blocks: u32,
     pub local_blocks: u32,
     /// KV のブロックを RAM に置く数(グローバル、ローカル)。番号は、VRAM の分に続く。計算に使えるのは VRAM の分だけ。
     pub saved_blocks: [u32; 2],
@@ -178,6 +180,9 @@ pub trait Backend {
     fn saved(&mut self, part: Part, id: u32) -> Result<&mut [u8]>;
     /// FFN の担当を変える。値は `densil_plan::Place` と同じ。
     fn set_places(&mut self, places: &[u32]) -> Result<()>;
+    /// 計算に使えるグローバル層のブロックを、番号 `[0, n)` にする。残る部分の中身は変わらない。VRAM が足りなければ、
+    /// 元のままにしてエラーを返す。
+    fn set_kv_blocks(&mut self, n: u32) -> Result<()>;
     fn interrupter(&self) -> Arc<dyn Interrupt>;
     fn stats(&self) -> Result<Stats>;
 

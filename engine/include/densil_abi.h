@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 12u
+#define DENSIL_ABI_VERSION 13u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -178,7 +178,9 @@ typedef struct densil_config {
   uint32_t global_kv_heads, global_head_dim;
   uint32_t max_read;      // densil_read_submit で 1 度に読むトークン数の上限。0 なら使わない
   uint32_t saved_global_blocks, saved_local_blocks;  // KV のブロックを RAM に置く数。使い始めるまで確保しない
-  uint32_t reserved;
+  // 始めに VRAM を割り当てる、グローバル層のブロックの数。残りは densil_engine_set_kv_blocks で後から増やす。
+  // 0 か global_blocks 以上なら、すべてを始めに確保し、実行中に変えない
+  uint32_t open_blocks;
 } densil_config;
 
 // 1 つの系列の、確定した KV。表の i 番目は、位置 256i〜256i+255 を持つブロックの番号。
@@ -342,7 +344,7 @@ DENSIL_API densil_status densil_draft_run(densil_engine* e, const densil_draft* 
 
 // KV のブロックを写す。pairs は (元, 先) の組の列。番号は、VRAM の global_blocks(local_blocks)個、RAM の
 // saved_global_blocks(saved_local_blocks)個の順。元と先の少なくとも一方は VRAM のブロックにする。
-// 計算に使えるのは、VRAM のブロックだけ。
+// 計算に使えるのは、VRAM のブロックだけ。VRAM の番号は、割り当てを減らしている間も変わらない。
 DENSIL_API densil_status densil_kv_copy(densil_engine* e, const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
 
 // 線形 Attention の状態を写す。pairs は (元, 先) の組の列。番号は、VRAM の states 個、RAM の saved_states 個の順。
@@ -357,6 +359,9 @@ DENSIL_API densil_status densil_saved_data(densil_engine* e, uint32_t part, uint
 
 // FFN の担当を変える。常駐以外へは、copies に含めた場所にだけ移せる。
 DENSIL_API densil_status densil_engine_set_places(densil_engine* e, const uint32_t* places, uint32_t n);
+// 計算に使える、グローバル層のブロックの数を変える(open_blocks で始めた場合だけ)。使えるのは番号 [0, n) で、その中身は
+// 変わらない。減らすと、n 以上の番号の中身は失われる。VRAM の予算を超えるときは DENSIL_NO_MEMORY を返し、元のままにする。
+DENSIL_API densil_status densil_engine_set_kv_blocks(densil_engine* e, uint32_t n);
 // 内蔵 GPU が受け持つ行の割合を固定する(0〜1)。負の値で自動調整に戻す。
 DENSIL_API densil_status densil_engine_set_igpu_share(densil_engine* e, float gate_up, float down);
 DENSIL_API densil_status densil_engine_info(densil_engine* e, densil_info* out);

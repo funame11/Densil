@@ -387,6 +387,52 @@ TEST(Kv, BlocksAreCopiedInEveryLayer) {
   }
 }
 
+// 割り当ての単位をまたぐ大きさで、増減しても中身が残り、返した分が空くことを確かめる。
+TEST(Kv, TheVramFollowsTheNumberOfBlocks) {
+  Gpu g;
+  KvPool kv{.layers = 5, .heads = 2, .blocks = 200, .open = 40, .q8 = true};
+  g.reserve_kv(kv);
+  g.commit(1 << 26);
+  const size_t block = kv.block_bytes();
+  size_t used = size_t(g.kv_open(kv, 40));
+  EXPECT_GE(used, 40 * block);
+  EXPECT_LT(used, 40 * block + 30 * (2 << 20));
+  EXPECT_EQ(g.kv_more(kv, 40), 0u);
+  std::vector<std::vector<uint8_t>> want(200, std::vector<uint8_t>(block));
+  const auto check = [&](int from, int to) {
+    std::vector<uint8_t> got(block);
+    for (int b = from; b < to; ++b) {
+      g.kv_save(kv, uint32_t(b), got.data()), g.sync();
+      ASSERT_TRUE(got == want[size_t(b)]) << b;
+    }
+  };
+  const auto put = [&](int from, int to) {
+    for (int b = from; b < to; ++b) {
+      for (auto& x : want[size_t(b)]) x = uint8_t(rng()());
+      g.kv_load(kv, want[size_t(b)].data(), uint32_t(b)), g.sync();
+    }
+  };
+  put(0, 40);
+  const size_t before = g.free_bytes();
+  size_t last = used;
+  for (int open : {41, 100, 200}) {
+    const size_t more = g.kv_more(kv, open);
+    EXPECT_EQ(ptrdiff_t(more), g.kv_open(kv, open));
+    used += more;
+    EXPECT_GE(used, last), last = used;
+  }
+  EXPECT_LE(g.free_bytes(), before);
+  put(40, 200);
+  g.kv_copy(kv, 3, 190), want[190] = want[3];
+  g.kv_copy(kv, 150, 7), want[7] = want[150];
+  check(0, 200);
+  for (int open : {100, 41, 40}) {
+    used = size_t(ptrdiff_t(used) + g.kv_open(kv, open));
+    check(0, open);
+  }
+  EXPECT_LT(used, 40 * block + 30 * (2 << 20)) << "増やしたときと同じ区切りで減らせば、すべて返る";
+}
+
 // --- ドラフターだけが使う計算 ---
 TEST(Draft, NormalizeMatmulAndConvolution) {
   const int n = 1024, rows = 70, group = 16, block = 5, kernel = 2;

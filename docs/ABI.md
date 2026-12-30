@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/ABI.md">日本語</a></sub>
 
-# C ABI v12
+# C ABI v13
 
 The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). The types and functions are declared in `engine/include/densil_abi.h`; this document sets the rules for using them.
 
@@ -69,7 +69,7 @@ Only Rust reads `.dnst`. The engine never touches files.
 2. For each tensor: `tensor_begin` → write → `tensor_commit` with the same memory. Any order; each tensor exactly once. Several may be open at a time and written from any thread, but the two functions are called from one thread. The integrated GPU is set up in the background meanwhile, so `info` does not report it until `ready`
 3. `ready`
 4. For each step: `submit` → (`mask`, if `n_masks` is 1 or more) → `wait` → (`commit`, to keep results in the KV cache). Long inputs can use `read_submit` → (`mask`) → `wait` instead
-5. Between steps, as needed: `draft_run`, `kv_copy`, `set_places`
+5. Between steps, as needed: `draft_run`, `kv_copy`, `set_places`, `set_kv_blocks`
 6. `destroy`, at any time. It waits for a submitted step to finish
 
 Only one step or `read_submit` can be submitted at a time. Calling in the wrong order returns `DENSIL_INVALID` and changes nothing.
@@ -83,6 +83,18 @@ The engine only holds the contents of blocks. It does not know which sequence us
 - Positions entirely outside the local-layer window may be `DENSIL_NONE`. The window is the larger of the main model's `window` and the drafter's.
 - Several sequences may read the same block. The caller guarantees that a block being written is not shared.
 - Block numbers run through the `global_blocks` (`local_blocks`) in VRAM first, then the `saved_global_blocks` (`saved_local_blocks`) in RAM. `densil_kv_copy` moves the contents between them, together with the drafter's KV. At least one side of each pair must be in VRAM. RAM blocks are saved copies and cannot be used directly in computation; each one is allocated when it is first used. `densil_saved_data` returns the location of the contents of a block or state in RAM, for saving it to a file. The layout is only valid between runs with the same model, drafter and version.
+
+### Resizing the KV cache
+
+If `densil_config.open_blocks` is smaller than `global_blocks`, only that many blocks get VRAM at first. `densil_engine_set_kv_blocks(n)` changes the usable blocks to the numbers `[0, n)`.
+
+- Addresses for all `global_blocks` are reserved up front and never change. The blocks that remain keep their contents, and results stay the same.
+- Shrinking loses the contents of blocks `n` and above. Move what you need with `kv_copy` first.
+- Blocks `n` and above cannot be used for computation or `kv_copy`. Block numbers in RAM start at `global_blocks` whatever `n` is.
+- VRAM is allocated in units of 2 MiB. What was added in one call is returned once none of it is needed, so shrinking in the same steps as growing returns everything.
+- If the VRAM budget would be exceeded or the allocation fails, it returns `DENSIL_NO_MEMORY` and changes nothing. Taking FFN layers out with `set_places` first makes room.
+- The KV cache of local layers cannot be resized. The one of `MTP` changes along with the global layers.
+- If the GPU driver does not support this, `create` returns `DENSIL_UNSUPPORTED`.
 
 ## Linear attention state
 

@@ -102,6 +102,90 @@ pub struct Load {
     pub gpu: u32,
 }
 
+/// 会話が伸びるにつれて VRAM を増やせる KV の配列。`[層][ブロック]` の順に並び、番地は始めに最大の分を取る。
+/// 計算エンジンの `Stretch` と対応させる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Array {
+    pub layers: u64,
+    /// 1 層分の番地の大きさ。
+    pub stride: u64,
+    /// 1 層の 1 ブロック。
+    pub block: u64,
+}
+
+impl Array {
+    /// VRAM を割り当てる単位。
+    const GRAIN: u64 = 2 << 20;
+
+    /// 各層の `blocks` 個を使えるようにするために、割り当てる大きさ。
+    fn bytes(&self, blocks: u32) -> u64 {
+        let (mut sum, mut end) = (0, 0);
+        for l in 0..self.layers {
+            let from = l * self.stride;
+            let to = (from + u64::from(blocks) * self.block).div_ceil(Self::GRAIN);
+            sum += to.max(end) - (from / Self::GRAIN).max(end);
+            end = to.max(end);
+        }
+        sum * Self::GRAIN
+    }
+}
+
+/// グローバル層の KV のうち、大きさを変えられる部分。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Growing {
+    /// 最も多いときのブロックの数。
+    pub blocks: u32,
+    pub arrays: Vec<Array>,
+}
+
+impl Growing {
+    /// `heads` 個のヘッドを持つ `layers` 層の、INT8 の KV を加える。
+    fn add(&mut self, layers: u64, heads: u32, dim: u32) {
+        let rows = u64::from(heads) * u64::from(KV_BLOCK);
+        let block = rows * u64::from(dim);
+        // K と V は、層の境目を割り当ての単位にそろえる
+        let whole = Array::GRAIN / gcd(Array::GRAIN, block);
+        let stride = u64::from(self.blocks).next_multiple_of(whole);
+        for block in [block, block, rows * 4, rows * 4] {
+            self.arrays.push(Array {
+                layers,
+                stride: stride * block,
+                block,
+            });
+        }
+    }
+
+    /// `blocks` 個を使えるようにするための VRAM。1 つのブロックを並べ直す場所も含む。
+    pub fn bytes(&self, blocks: u32) -> u64 {
+        let one: u64 = self.arrays.iter().map(|a| a.layers * a.block).sum();
+        self.arrays.iter().map(|a| a.bytes(blocks)).sum::<u64>() + one.next_multiple_of(PAGE)
+    }
+
+    /// 始めからすべてを確保するときの VRAM。[`Sizes::kv`] と [`Sizes::draft`] に含まれている量。
+    pub fn fixed(&self) -> u64 {
+        let one: u64 = self.arrays.iter().map(|a| a.layers * a.block).sum();
+        one * u64::from(self.blocks)
+    }
+
+    /// VRAM の `room` バイトに収まる、最も多いブロックの数。
+    pub fn fit(&self, room: u64) -> u32 {
+        let (mut low, mut high) = (0, self.blocks + 1);
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if self.bytes(mid) <= room {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sizes {
     pub ffn: Vec<Ffn>,
@@ -123,6 +207,8 @@ pub struct Sizes {
     pub block: [u64; 2],
     /// RAM に移しておきたいブロックの数。
     pub blocks: [u32; 2],
+    /// 実行中に大きさを変えられる KV。`arrays` が空なら変えない。
+    pub growing: Growing,
 }
 
 impl Sizes {
@@ -189,6 +275,7 @@ impl Sizes {
             state: state_bytes(c),
             block: block_bytes(c, draft.map(|d| &d.config)),
             blocks: saved_blocks(c, draft.map(|d| &d.config), shape),
+            growing: growing(c, draft.map(|d| &d.config), shape),
         }
     }
 
@@ -273,6 +360,22 @@ fn saved_blocks(c: &ModelConfig, draft: Option<&DraftConfig>, s: Shape) -> [u32;
         n => n.div_ceil(KV_BLOCK) + 1,
     };
     [s.global_blocks, window * (8 + 4 * s.sequences)]
+}
+
+/// グローバル層の KV と、同じ番号のブロックを使う MTP の KV。
+fn growing(c: &ModelConfig, draft: Option<&DraftConfig>, s: Shape) -> Growing {
+    let ([global, _], h) = (kinds(c), c.heads(false));
+    let mut g = Growing {
+        blocks: s.global_blocks,
+        arrays: Vec::new(),
+    };
+    if global > 0 {
+        g.add(global, h.kv, h.dim);
+        if let Some(d) = draft.filter(|d| d.kind == Drafter::Mtp) {
+            g.add(1, d.n_kv_head, d.head_dim);
+        }
+    }
+    g
 }
 
 /// ローカル層とドラフターが見る範囲。どちらもなければ 0。

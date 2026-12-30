@@ -20,15 +20,19 @@ struct Shared {
 // 1 ステップの間の値は scratch に置き、採用が決まってからブロックへ写す。
 struct KvPool {
   int layers = 0, heads = 0, blocks = 0;
+  int open = 0;    // VRAM を割り当ててあるブロックの数。0 なら全部で、実行中に変えられない
+  int stride = 0;  // 1 層の番地が占めるブロックの数。0 なら blocks と同じ
   bool q8 = false;     // INT8 と 1 位置ごとの係数。偽なら f16
   int dim = HEAD_DIM;  // ヘッドの次元。128、256、512
   // [層][ブロック][KV ヘッド][256][dim]。scratch は [層][KV ヘッド][MAX_BATCH][dim]
   uint8_t *k = nullptr, *v = nullptr, *tk = nullptr, *tv = nullptr;
   float *ks = nullptr, *vs = nullptr, *tks = nullptr, *tvs = nullptr;
+  size_t parts = 0;       // 番地だけを取った配列の、最初の番号
+  uint8_t* flat = nullptr;  // 番地だけを取ったとき、1 つのブロックの全層を続けて並べる場所
 
   size_t row() const { return size_t(dim) * (q8 ? 1 : 2); }
   size_t block_rows() const { return size_t(heads) * KV_BLOCK; }
-  size_t layer_rows() const { return block_rows() * blocks; }
+  size_t layer_rows() const { return block_rows() * (stride ? stride : blocks); }
   size_t block_bytes() const { return 2 * layers * block_rows() * (row() + (q8 ? 4 : 0)); }  // 全層の 1 ブロック
 };
 
@@ -162,7 +166,12 @@ class Gpu {
   void squares(const float* in, const float* bias, int q, int k, int T, int stride, float* out);
   // gate がなければ、結果をそのまま書く
   void attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out, bool chain = false);
+  // p.open が 0 でなければ、K と V には番地だけを取る。commit の後に kv_open で割り当てる
   void reserve_kv(KvPool& p);
+  // open 個のブロックを使えるようにするために、新しく割り当てる大きさ
+  size_t kv_more(const KvPool& p, int open) const;
+  // 使えるブロックの数を変え、割り当てている大きさの増減を返す。減らすときは、[0, open) の中身だけが残る
+  ptrdiff_t kv_open(KvPool& p, int open);
   // 層 [first, first + layers) の scratch の src[i] 番目を、token[i] が指す位置へ書く
   void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n, int first, int layers);
   void kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n) { kv_store(p, r, src, n, 0, p.layers); }

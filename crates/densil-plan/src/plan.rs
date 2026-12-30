@@ -9,7 +9,7 @@
 
 use crate::calibrate::Calibration;
 use crate::cost::Prediction;
-use crate::layout::{Ffn, MAX_READ, RING_SLOTS, Sizes};
+use crate::layout::{Ffn, KV_BLOCK, MAX_READ, RING_SLOTS, Sizes};
 use crate::machine::Budget;
 use crate::timeline::{self, Step};
 use densil_core::{Error, Result, Shortage, pick, tr};
@@ -51,6 +51,8 @@ pub struct Request {
     pub pinned_limit: u64,
     /// 層の大きさが違うときに、試す配置の数。
     pub search: u32,
+    /// KV に使っていない VRAM を、KV が伸びるまで FFN に使う。
+    pub lend: bool,
 }
 
 impl Default for Request {
@@ -63,6 +65,7 @@ impl Default for Request {
             // 2.6 GB まで固定しても速度が落ちないことを実測した(docs/DESIGN.md 3.1)。3.4 GB も動作を確認済み
             pinned_limit: 3_500_000_000,
             search: 40_000,
+            lend: false,
         }
     }
 }
@@ -81,6 +84,15 @@ pub struct Plan {
     pub movable: Vec<bool>,
     /// VRAM に常駐する層の重みを、RAM にも置くか。置いてあれば、実行中に VRAM を減らせる。
     pub backed: bool,
+    /// 常駐する層のうち、KV が伸びたら RAM へ移して場所を譲るもの。譲る順に並ぶ。RAM にも重みを置く。
+    pub lent: Vec<usize>,
+    /// `lent` の先頭から 0 層、1 層、… を譲ったときに、VRAM に置けるグローバル層の KV のブロックの数。最後は
+    /// 必要な数のすべて。空なら、始めにすべてを確保して変えない。
+    pub open_blocks: Vec<u32>,
+    /// VRAM の KV を減らしている間も、始めからすべてを確保したときと同じだけの KV を残せるか。
+    pub keeps_all: bool,
+    /// 実行中に、最も多いときに使う VRAM。
+    pub vram_peak: u64,
     /// 固定メモリに置く FFN。いま転送していない写しも含む。
     pub pinned_pool: u64,
     /// 書き出しを使い回すために、RAM に残す線形 Attention の状態の数。
@@ -148,6 +160,12 @@ impl Plan {
         for (l, f) in s.ffn.iter().enumerate() {
             let movable = self.movable[l];
             match self.layers[l] {
+                // 初めから RAM の層と同じ写しを置き、VRAM にいる間も残す
+                Place::Resident if self.lent.contains(&l) => {
+                    vram += f.native;
+                    shared += f.ram;
+                    spare += f.backed() - f.ram;
+                }
                 Place::Resident => {
                     vram += f.native;
                     spare += if self.backed { f.backed() } else { 0 };
@@ -187,6 +205,21 @@ impl Plan {
         self.ram.total() <= self.budget.ram && self.pinned_pool + self.ram.attn <= r.pinned_limit
     }
 
+    /// 始めから KV をすべて確保する計画に変える。譲る層は、初めから RAM に置く。
+    pub fn settle(&mut self, s: &Sizes) {
+        let Some(&open) = self.open_blocks.first() else {
+            return;
+        };
+        for l in std::mem::take(&mut self.lent) {
+            self.layers[l] = Place::Ram;
+        }
+        self.open_blocks.clear();
+        let more = s.growing.fixed().saturating_sub(s.growing.bytes(open));
+        self.vram.kv_and_work += more;
+        self.account(s);
+        self.vram_peak = self.vram.total();
+    }
+
     /// 転送用の枠に要る大きさ。
     fn slot(&self, s: &Sizes) -> u64 {
         let sent = s.ffn.iter().zip(&self.layers);
@@ -218,7 +251,7 @@ impl Plan {
         let both = bit(Place::Streamed) | bit(Place::Ram);
         let of = |(l, &p): (usize, &Place)| match p {
             _ if self.movable[l] => both,
-            Place::Resident if self.backed => bit(p) | bit(Place::Ram),
+            Place::Resident if self.backed || self.lent.contains(&l) => bit(p) | bit(Place::Ram),
             _ => bit(p),
         };
         self.layers.iter().enumerate().map(of).collect()
@@ -237,6 +270,9 @@ const SPARE_STREAMS: usize = 12;
 const SAVED_STATES: u64 = 8;
 /// VRAM からあふれた KV を移すために使う RAM の上限。
 const SAVED_KV: u64 = 2 << 30;
+
+/// VRAM を FFN に貸すときに、始めから確保する KV のトークン数。
+const LEAST_KV: u32 = 16_384;
 
 /// 計画を立てる。ドラフターが入らなければ外して計算し直す。
 ///
@@ -329,6 +365,10 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             attn_streamed: spaced(n, attn_in_ram),
             movable: vec![false; n as usize],
             backed: false,
+            lent: Vec::new(),
+            open_blocks: Vec::new(),
+            keeps_all: false,
+            vram_peak: 0,
             pinned_pool: 0,
             saved_states: 0,
             saved_blocks: [0; 2],
@@ -459,8 +499,79 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     if r.streamed.is_none() {
         spare(&mut best, s, r);
     }
+    best.vram_peak = best.vram.total();
+    if r.lend && r.streamed.is_none() {
+        lend(&mut best, s, r, cal);
+    }
     save_blocks(&mut best, s);
     Ok(best)
+}
+
+/// KV の VRAM は、会話が伸びるまで使わない。それまでは FFN を常駐させておき、伸びたら 1 層ずつ譲らせる。
+///
+/// 渡される計画は、KV をすべて確保しても収まるもの。層をすべて譲ればその計画に戻るので、足りなくなることはない。
+fn lend(p: &mut Plan, s: &Sizes, r: Request, cal: &Calibration) {
+    let g = &s.growing;
+    let start = (LEAST_KV / KV_BLOCK).min(g.blocks);
+    if g.arrays.is_empty() || start == g.blocks {
+        return;
+    }
+    // KV と常駐する FFN に使える量
+    let room = p.budget.vram - (p.vram.total() - p.vram.tier3 - g.fixed());
+    let spread = |v: Vec<usize>| -> Vec<usize> {
+        // 黄金比の倍数の順に選ぶと、途中で打ち切ってもほぼ等間隔になる
+        let at = |i: usize| (i as f64 * 0.618_033_988_749_895).fract();
+        let mut order: Vec<usize> = (0..v.len()).collect();
+        order.sort_by(|&a, &b| at(a).total_cmp(&at(b)));
+        order.into_iter().map(|i| v[i]).collect()
+    };
+    let of = |x| {
+        let all = (0..p.layers.len()).filter(|&l| p.layers[l] == x && !p.movable[l]);
+        spread(all.collect())
+    };
+    let (idle, own) = (of(Place::Ram), of(Place::Resident));
+    let mut added = Vec::new();
+    let mut used = p.vram.tier3;
+    for l in idle {
+        let more = used + s.ffn[l].native;
+        if more + g.bytes(start) <= room {
+            used = more;
+            added.push(l);
+        }
+    }
+    while !added.is_empty() {
+        let mut q = p.clone();
+        added.iter().for_each(|&l| q.layers[l] = Place::Resident);
+        let mut left: u64 = (0..q.layers.len())
+            .filter(|&l| q.layers[l] == Place::Resident)
+            .map(|l| s.ffn[l].native)
+            .sum();
+        q.open_blocks = vec![g.fit(room.saturating_sub(left))];
+        q.vram_peak = 0;
+        // 後から加えた順に譲れば、残りは等間隔に近いままになる。割り当ての端数で足りなければ、もとの層も譲る
+        for &l in added.iter().rev().chain(&own) {
+            let open = q.open_blocks[q.lent.len()];
+            q.vram_peak = q.vram_peak.max(left + g.bytes(open));
+            if open == g.blocks {
+                break;
+            }
+            left -= s.ffn[l].native;
+            q.lent.push(l);
+            q.open_blocks.push(g.fit(room.saturating_sub(left)));
+        }
+        let last = q.open_blocks[q.lent.len()];
+        q.vram_peak = q.vram_peak.max(left + g.bytes(last)) + p.budget.vram - room;
+        q.account(s);
+        if last == g.blocks && !q.lent.is_empty() && q.fits(r) {
+            let less = g.fixed().saturating_sub(g.bytes(q.open_blocks[0]));
+            q.vram.kv_and_work = q.vram.kv_and_work.saturating_sub(less);
+            q.rho += less as f64 / s.weights() as f64;
+            q.predicted = q.predict(s, cal, r.tokens);
+            *p = q;
+            return;
+        }
+        added.pop();
+    }
 }
 
 /// 残った RAM の半分までを、VRAM からあふれた KV のために使う。
@@ -477,6 +588,16 @@ fn save_blocks(p: &mut Plan, s: &Sizes) {
         if s.block[1] > 0 && n[1] < s.blocks[1] / 4 {
             n = [0; 2];
         }
+    }
+    // VRAM の KV を減らしている間は、その分も RAM に置く
+    if let Some(&open) = p.open_blocks.first()
+        && n[0] > 0
+    {
+        let rest = (p.budget.ram - p.ram.total()).saturating_sub(sum(n)) / 2;
+        let want = s.growing.blocks - open;
+        let more = rest.checked_div(s.block[0]).unwrap_or(0);
+        n[0] += want.min(u32::try_from(more).unwrap_or(u32::MAX));
+        p.keeps_all = u64::from(want) <= more;
     }
     p.saved_blocks = n;
     p.ram.kv = sum(n);
@@ -691,6 +812,109 @@ mod tests {
             state: 0,
             block: [0; 2],
             blocks: [0; 2],
+            growing: crate::layout::Growing::default(),
+        }
+    }
+
+    /// 16K から 128K まで KV を増やせる場合。
+    fn growing(mut s: Sizes, tokens: u32) -> Sizes {
+        s.growing.blocks = tokens / KV_BLOCK;
+        let block = 2 * 256 * 128;
+        for block in [block, block, 2048, 2048] {
+            s.growing.arrays.push(crate::layout::Array {
+                layers: 13,
+                stride: u64::from(s.growing.blocks.next_multiple_of(32)) * block,
+                block,
+            });
+        }
+        s.kv += s.growing.fixed();
+        s.block[0] = s.growing.fixed() / u64::from(s.growing.blocks);
+        s.blocks[0] = s.growing.blocks;
+        s
+    }
+
+    fn check_lent(p: &Plan, s: &Sizes) {
+        let g = &s.growing;
+        assert_eq!(p.open_blocks.len(), p.lent.len() + 1);
+        assert_eq!(p.open_blocks.last(), Some(&g.blocks));
+        assert!(p.open_blocks.is_sorted());
+        let mut used = p.vram.total();
+        let mut peak = used;
+        for (k, l) in p.lent.iter().enumerate() {
+            assert_eq!(p.layers[*l], Place::Resident);
+            assert_eq!(p.copies()[*l], 0b101, "RAM にも置く");
+            used += g.bytes(p.open_blocks[k + 1]) - g.bytes(p.open_blocks[k]);
+            used -= s.ffn[*l].native;
+            assert!(used <= p.budget.vram, "{k}: {used}");
+            peak = peak.max(used);
+        }
+        assert_eq!(p.vram_peak, peak);
+        assert!(p.ram.total() <= p.budget.ram);
+    }
+
+    /// 長い会話に備えても、短い間は、短い会話だけに備えたときと同じくらい FFN を常駐させる。
+    #[test]
+    fn the_cache_lends_its_vram_until_it_grows() {
+        let cal = Calibration::example();
+        let b = budget(7_300_000_000, 20_000_000_000);
+        let r = Request {
+            tokens: 8.0,
+            draft: true,
+            ..Default::default()
+        };
+        let base = muse();
+        let short = plan(&growing(base.clone(), 16_384), b, r, &cal).unwrap();
+        for tokens in [65_536, 131_072, 262_144] {
+            let s = growing(base.clone(), tokens);
+            let r = Request { lend: true, ..r };
+            let (fixed, p) = (
+                plan(&s, b, Request { lend: false, ..r }, &cal).unwrap(),
+                plan(&s, b, r, &cal).unwrap(),
+            );
+            check_lent(&p, &s);
+            assert!(fixed.open_blocks.is_empty() && fixed.lent.is_empty());
+            assert!(p.open_blocks[0] >= 64);
+            assert!(p.count(Place::Resident) + 1 >= short.count(Place::Resident));
+            assert!(p.count(Place::Resident) > fixed.count(Place::Resident));
+            assert!(p.predicted.step_s < fixed.predicted.step_s);
+            // RAM が足りれば、残せる会話の量も減らない
+            let kept = |p: &Plan| p.saved_blocks[0] + p.open_blocks.first().unwrap_or(&0);
+            if p.keeps_all {
+                assert_eq!(kept(&p), kept(&fixed) + s.growing.blocks);
+            }
+            // 増減できない PC では、始めからすべてを確保する計画に戻せる
+            let mut q = p.clone();
+            q.settle(&s);
+            assert!(q.lent.is_empty() && q.open_blocks.is_empty());
+            assert!(q.vram.total() <= b.vram && q.ram.total() <= b.ram);
+            assert_eq!(q.vram_peak, q.vram.total());
+        }
+        // 短い会話だけなら、貸すものがない
+        let r = Request { lend: true, ..r };
+        let p = plan(&growing(base, 16_384), b, r, &cal).unwrap();
+        assert!(p.lent.is_empty() && p.open_blocks.is_empty());
+        assert_eq!(p.vram_peak, p.vram.total());
+    }
+
+    proptest! {
+        /// 層の大きさがばらばらで、RAM へ移すと形が変わるものがあっても、どの段でも予算に収まる。
+        #[test]
+        fn lending_never_exceeds_the_budget(
+            vram in 2_500u64..12_000, ram in 4_000u64..32_000, tokens in 1u32..300_000, use_draft: bool,
+            ffn in prop::collection::vec((20u64..400, 100u64..300, any::<bool>()), 8..60), same_size: bool, attn in 1u64..100,
+        ) {
+            const M: u64 = 1 << 20;
+            let ffn = ffn.iter().map(|x| if same_size { ffn[0] } else { *x });
+            let ffn = ffn.map(|(native, ram, same)| Ffn { native: native * M, ram: native * M * if same { 100 } else { ram } / 100, same });
+            let ffn: Vec<_> = ffn.collect();
+            let s = Sizes { attn_layer: attn * M, attn_total: ffn.len() as u64 * attn * M, draft: 700 * M, ffn, ..muse() };
+            let s = growing(s, tokens.next_multiple_of(KV_BLOCK));
+            let r = Request { tokens: 8.0, draft: use_draft, lend: true, search: 200, ..Request::default() };
+            if let Ok(p) = plan(&s, budget(vram * M, ram * M), r, &Calibration::example())
+                && !p.lent.is_empty()
+            {
+                check_lent(&p, &s);
+            }
         }
     }
 
@@ -798,6 +1022,7 @@ mod tests {
             state: 153_944_064,
             block: [0; 2],
             blocks: [0; 2],
+            growing: crate::layout::Growing::default(),
         }
     }
 
@@ -932,7 +1157,7 @@ mod tests {
             let ffn = ffn.iter().map(|x| if same_size { ffn[0] } else { *x });
             let ffn = ffn.map(|(native, ram, same)| Ffn { native: native * M, ram: native * M * if same { 100 } else { ram } / 100, same }).collect();
             let less = (u64::from(n) - 1) * (attn * M / 100 * uneven);
-            let s = Sizes { ffn, attn_layer: attn * M, attn_total: u64::from(n) * attn * M - less, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, state: state * M, block: block.map(|n| n * M), blocks };
+            let s = Sizes { ffn, attn_layer: attn * M, attn_total: u64::from(n) * attn * M - less, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, state: state * M, block: block.map(|n| n * M), blocks, growing: crate::layout::Growing::default() };
             let b = budget(vram * M, ram * M);
             let r = Request { tokens, draft: use_draft, streamed, search: 200, ..Request::default() };
             let cal = Calibration::example();

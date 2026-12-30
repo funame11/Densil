@@ -28,17 +28,20 @@ use std::ops::Range;
 struct Pool {
     refs: Vec<u32>,
     vram: u32,
+    /// `vram` のうち、使える数。番号は先頭から続く。
+    open: u32,
     free: Vec<u32>,
     /// RAM の空き。
     spare: Vec<u32>,
 }
 
 impl Pool {
-    fn new(vram: u32, ram: u32) -> Self {
+    fn new(vram: u32, open: u32, ram: u32) -> Self {
         Self {
             refs: vec![0; (vram + ram) as usize],
             vram,
-            free: (0..vram).rev().collect(),
+            open,
+            free: (0..open).rev().collect(),
             spare: (vram..vram + ram).rev().collect(),
         }
     }
@@ -72,6 +75,10 @@ impl Pool {
     fn moved(&mut self, from: u32, to: u32) {
         self.refs.swap(from as usize, to as usize);
         self.give(from);
+    }
+    /// VRAM の、使用中のブロックの数。
+    fn used(&self) -> usize {
+        self.open as usize - self.free.len()
     }
     fn in_ram(&self, b: u32) -> bool {
         b != NONE && b >= self.vram
@@ -255,10 +262,18 @@ const PINS: usize = 8;
 impl Kv {
     pub fn new(limits: Limits) -> Self {
         Self {
-            global: Pool::new(limits.global_blocks, limits.saved_blocks[0]),
-            local: Pool::new(limits.local_blocks, limits.saved_blocks[1]),
-            states: Pool::new(limits.states, 0),
-            saved: Pool::new(limits.saved_states, 0),
+            global: Pool::new(
+                limits.global_blocks,
+                limits.open_blocks,
+                limits.saved_blocks[0],
+            ),
+            local: Pool::new(
+                limits.local_blocks,
+                limits.local_blocks,
+                limits.saved_blocks[1],
+            ),
+            states: Pool::new(limits.states, limits.states, 0),
+            saved: Pool::new(limits.saved_states, limits.saved_states, 0),
             limits,
             cached: Vec::new(),
             clock: 0,
@@ -530,6 +545,101 @@ impl Kv {
         (self.limits.global_blocks, self.limits.local_blocks)
     }
 
+    /// グローバル層のブロックのうち、いま VRAM にある数。
+    pub fn open_blocks(&self) -> u32 {
+        self.global.open
+    }
+
+    /// VRAM が増えたので、`n` 個まで使う。
+    pub fn unfold(&mut self, n: u32) {
+        let p = &mut self.global;
+        // 若い番号から使えば、後で畳むときに移すものが少ない
+        p.free.splice(0..0, (p.open..n).rev());
+        p.open = p.open.max(n);
+    }
+
+    /// 過去の系列だけが使う VRAM のブロックのうち、RAM に移す場所がない数。
+    pub fn stuck(&self) -> u32 {
+        let spare = if self.full {
+            0
+        } else {
+            self.global.spare.len()
+        };
+        let idle = self.idle().iter().filter(|&&x| x).count();
+        idle.saturating_sub(spare) as u32
+    }
+
+    /// グローバル層の VRAM のブロックごとに、過去の系列だけが使っているか。
+    fn idle(&self) -> Vec<bool> {
+        let p = &self.global;
+        let mut seen = vec![0; p.vram as usize];
+        for c in &self.cached {
+            for &x in c.track.global.iter().filter(|&&x| x < p.vram) {
+                seen[x as usize] += 1;
+            }
+        }
+        let own = seen.iter().zip(&p.refs);
+        own.map(|(&n, &r)| n > 0 && n == r).collect()
+    }
+
+    /// 使うブロックを番号 `[0, n)` に寄せ、残りの VRAM を返せるようにする。入りきらない過去の系列は、古い順に RAM へ
+    /// 移す。`active` は、進行中のすべての系列。
+    ///
+    /// RAM にも入りきらないときは、`drop` なら古いものから捨て、そうでなければ何もせずに `false` を返す。
+    pub fn fold<'a>(
+        &mut self,
+        n: u32,
+        active: impl Iterator<Item = &'a mut Track>,
+        drop: bool,
+        b: &mut dyn Backend,
+    ) -> Result<bool> {
+        if n >= self.global.open {
+            return Ok(true);
+        }
+        let over = self.global.used().saturating_sub(n as usize);
+        let idle = self.idle().iter().filter(|&&x| x).count();
+        if over > idle || (!drop && over > self.global.spare.len()) {
+            return Ok(false);
+        }
+        while self.global.used() > n as usize {
+            // 短い系列も、VRAM が足りないわけではないので捨てない
+            if !self.stow(Kind::Global, 0, b) && !(drop && !self.full && self.evict(Kind::Global)) {
+                return Ok(false);
+            }
+        }
+        // 若い番号の空きへ移す
+        let p = &mut self.global;
+        let mut low: Vec<u32> = p.free.iter().copied().filter(|&x| x < n).collect();
+        let mut to = vec![NONE; p.vram as usize];
+        let mut pairs = Vec::new();
+        for x in n..p.open {
+            if p.refs[x as usize] > 0 {
+                let y = low.pop().expect("counted above");
+                to[x as usize] = y;
+                pairs.push([x, y]);
+            }
+        }
+        b.copy_blocks(&pairs, &[])?;
+        for [x, y] in pairs {
+            p.refs.swap(x as usize, y as usize);
+        }
+        p.free = low;
+        p.open = n;
+        let rename = |t: &mut Track| {
+            for x in &mut t.global {
+                if let Some(&y) = to.get(*x as usize)
+                    && y != NONE
+                {
+                    *x = y;
+                }
+            }
+        };
+        self.cached.iter_mut().for_each(|c| rename(&mut c.track));
+        active.for_each(rename);
+        self.changed();
+        Ok(true)
+    }
+
     /// 線形 Attention の状態を扱うか。
     pub fn linear(&self) -> bool {
         self.limits.states > 0
@@ -786,7 +896,7 @@ impl Kv {
     /// VRAM の空きを、1 つは作る。
     fn room(&mut self, k: Kind, b: &mut dyn Backend) -> Result<()> {
         while self.pool(k).free.is_empty() {
-            if !self.stow(k, b) && !self.evict(k) {
+            if !self.stow(k, self.short, b) && !self.evict(k) {
                 return Err(Error::Engine(
                     pick("not enough KV blocks", "KV のブロックが足りません").into(),
                 ));
@@ -795,9 +905,9 @@ impl Kv {
         Ok(())
     }
 
-    /// 過去の系列だけが持つブロックのうち、最も長く使っていないものを RAM へ移す。短い系列のものなら、その系列を
-    /// 捨てる。どちらもできなければ `false`。
-    fn stow(&mut self, k: Kind, b: &mut dyn Backend) -> bool {
+    /// 過去の系列だけが持つブロックのうち、最も長く使っていないものを RAM へ移す。`short` より短い系列のものなら、
+    /// その系列を捨てる。どちらもできなければ `false`。
+    fn stow(&mut self, k: Kind, short: usize, b: &mut dyn Backend) -> bool {
         let pool = match k {
             Kind::Global => &self.global,
             Kind::Local => &self.local,
@@ -822,7 +932,7 @@ impl Kv {
         let Some((_, i, from)) = found else {
             return false;
         };
-        if self.cached[i].track.len() < self.short {
+        if self.cached[i].track.len() < short {
             let c = self.cached.swap_remove(i);
             self.release(c.track);
             return true;
@@ -1236,8 +1346,7 @@ impl Kv {
 
     /// VRAM の、使用中のブロックの数(グローバル、ローカル)。過去の系列の分も含む。
     pub fn used(&self) -> (usize, usize) {
-        let used = |p: &Pool| p.vram as usize - p.free.len();
-        (used(&self.global), used(&self.local))
+        (self.global.used(), self.local.used())
     }
 
     /// 参照の数が、実際に持っている系列と合うかを確かめる。
@@ -1286,13 +1395,15 @@ impl Kv {
                 pool.free.len() + pool.spare.len(),
                 "freed twice"
             );
-            assert!(pool.free.iter().all(|&b| b < pool.vram));
+            assert!(pool.free.iter().all(|&b| b < pool.open));
+            let closed = &pool.refs[pool.open as usize..pool.vram as usize];
+            assert!(closed.iter().all(|&r| r == 0), "used without memory");
             assert!(pool.spare.iter().all(|&b| b >= pool.vram));
             let mut held = active.iter().flat_map(|t| of(t));
             assert!(held.all(|&b| b < pool.vram || b == NONE), "used in RAM");
             assert!(free.iter().all(|&b| pool.refs[b as usize] == 0));
             let zero = pool.refs.iter().filter(|&&r| r == 0).count();
-            assert_eq!(zero, free.len(), "leak");
+            assert_eq!(zero, free.len() + closed.len(), "leak");
         }
     }
 }
@@ -1313,6 +1424,7 @@ mod tests {
             max_picks: 16,
             max_seqs: 8,
             global_blocks: blocks,
+            open_blocks: blocks,
             local_blocks: blocks,
             window,
             saved_blocks: [0; 2],
@@ -1848,19 +1960,36 @@ mod tests {
             saved in prop::sample::select(vec![None, Some(0u32), Some(1), Some(3)]),
             ram in prop::array::uniform2(prop::sample::select(vec![0u32, 1, 7, 40])),
             room in prop::sample::select(vec![None, Some(60_000u64), Some(u64::MAX)]),
-            ops in prop::collection::vec((0u8..6, 0u32..3, 1usize..700, 0usize..4), 1..40),
+            short in prop::sample::select(vec![0usize, 300]),
+            ops in prop::collection::vec((0u8..7, 0u32..3, 1usize..700, 0usize..4), 1..40),
         ) {
             let f = Folder::new();
             let l = Limits { window, saved_blocks: ram, ..saved.map_or(limits(24, 0), |s| linear(24, s)) };
             let (mut kv, mut b) = (Kv::new(l), mock(l));
-            (kv.short, kv.joining) = (0, 1);
+            (kv.short, kv.joining) = (short, 1);
             if let Some(room) = room {
                 f.attach(&mut kv, &mut b, room);
             }
             let mut live: Vec<Track> = Vec::new();
             for (op, family, n, at) in ops {
                 let reserved: u32 = live.iter().map(|t| kv.need(t.len() + 700).0).sum();
+                if op < 3 {
+                    b.set_kv_blocks(24).unwrap();
+                    kv.unfold(24);
+                }
                 match op {
+                    6 => {
+                        // 進行中の系列が使う分は、いつも残る
+                        let to = 1 + (n % 24) as u32;
+                        let before = kv.cached.len();
+                        if kv.fold(to, live.iter_mut(), at % 2 == 0, &mut b).unwrap() {
+                            let held: std::collections::HashSet<u32> = live.iter().flat_map(|t| t.global.clone()).collect();
+                            prop_assert!(held.len() <= to as usize && held.iter().all(|&x| x < to));
+                            b.set_kv_blocks(kv.open_blocks()).unwrap();
+                        }
+                        // 短い系列でも、捨ててよいと言われなければ減らない
+                        prop_assert!(at % 2 == 0 || kv.cached.len() == before);
+                    }
                     0 | 1 if live.len() < 4 && reserved + kv.need(1400).0 <= 24 => {
                         // 同じ family の入力は、書き出しを共有する
                         let mut p: Vec<u32> = (0..n as u32).map(|i| family * 300 + i % 300).collect();
@@ -1891,7 +2020,7 @@ mod tests {
                     5 if live.is_empty() && n % 3 == 0 => {
                         drop(kv);
                         (kv, b) = (Kv::new(l), mock(l));
-                        (kv.short, kv.joining) = (0, 1);
+                        (kv.short, kv.joining) = (short, 1);
                         if let Some(room) = room {
                             f.attach(&mut kv, &mut b, room);
                         }

@@ -16,6 +16,7 @@
 
 #include "cpu.hpp"
 #include "matmul.hpp"
+#include "vmem.hpp"
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
@@ -29,6 +30,7 @@
 #include <bit>
 #include <deque>
 #include <immintrin.h>
+#include <numeric>
 #include <type_traits>
 
 namespace densil {
@@ -260,6 +262,15 @@ __global__ void k_kv_store(KvArgs c, size_t layer_rows, const TokenRef* token, c
   reinterpret_cast<E*>(c.k + to * HD * (Q8 ? 1 : 2))[d] = reinterpret_cast<const E*>(c.tk + from * HD * (Q8 ? 1 : 2))[d];
   reinterpret_cast<E*>(c.v + to * HD * (Q8 ? 1 : 2))[d] = reinterpret_cast<const E*>(c.tv + from * HD * (Q8 ? 1 : 2))[d];
   if (Q8 && !d) c.ks[to] = c.tks[from], c.vs[to] = c.tvs[from];
+}
+
+// 層ごとに離れた bytes バイトずつを写す。分けて割り当てた領域をまたぐコピーは、cudaMemcpy2D では断られる。
+__global__ void k_copy_layers(uint8_t* to, size_t to_stride, const uint8_t* from, size_t from_stride, size_t bytes, int layers) {
+  const size_t each = bytes / sizeof(uint4), all = each * layers;
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < all; i += size_t(gridDim.x) * blockDim.x) {
+    const size_t l = i / each, k = i % each;
+    reinterpret_cast<uint4*>(to + l * to_stride)[k] = reinterpret_cast<const uint4*>(from + l * from_stride)[k];
+  }
 }
 
 // ---- 線形 Attention(Gated DeltaNet)----
@@ -777,6 +788,7 @@ struct Gpu::Impl {
   uint8_t* arena = nullptr;
   std::vector<uint8_t*> pinned, single;
   std::vector<HostMem> shared;
+  std::vector<std::unique_ptr<Stretch>> stretches;  // 大きさを変えられる KV。1 つの KvPool が、K、V と、q8 ならその係数の順に使う
   uint8_t* stage[2]{};
   cudaEvent_t staged[2]{};  // stage の中身を送り終えた印
   int stage_at = 0;
@@ -865,6 +877,7 @@ Gpu::~Gpu() {
   for (auto* p : d->pinned) cudaFreeHost(p);
   for (auto* p : d->single) cudaFree(p);
   for (auto& m : d->shared) cudaHostUnregister(m.data());
+  d->stretches.clear();
   if (d->arena) cudaFree(d->arena);
   if (d->s) cudaStreamDestroy(d->s);
   if (d->c) cudaStreamDestroy(d->c);
@@ -1006,11 +1019,50 @@ void Gpu::activate(const float* gate_up, float* p, int ff, int T, bool gelu) {
 }
 void Gpu::reserve_kv(KvPool& p) {
   const size_t rows = p.layer_rows() * p.layers, scratch = size_t(p.layers) * p.heads * MAX_BATCH;
-  reserve(&p.k, rows * p.row()), reserve(&p.v, rows * p.row());
   reserve(&p.tk, scratch * p.row()), reserve(&p.tv, scratch * p.row());
-  if (!p.q8) return;
-  reserve(&p.ks, rows * 4), reserve(&p.vs, rows * 4);
-  reserve(&p.tks, scratch * 4), reserve(&p.tvs, scratch * 4);
+  if (p.q8) reserve(&p.tks, scratch * 4), reserve(&p.tvs, scratch * 4);
+  if (!p.open) {
+    reserve(&p.k, rows * p.row()), reserve(&p.v, rows * p.row());
+    if (p.q8) reserve(&p.ks, rows * 4), reserve(&p.vs, rows * 4);
+    return;
+  }
+  // 番地はいくらでもあるので、K と V の層の境目を、割り当ての単位にそろえる
+  const size_t block = p.block_rows() * p.row(), whole = Stretch::GRAIN / std::gcd(Stretch::GRAIN, block);
+  p.stride = int((size_t(p.blocks) + whole - 1) / whole * whole), p.parts = d->stretches.size();
+  const auto add = [&](size_t row) {
+    d->stretches.push_back(std::make_unique<Stretch>(p.layers, p.layer_rows() * row, p.block_rows() * row));
+    return d->stretches.back()->data();
+  };
+  p.k = add(p.row()), p.v = add(p.row());
+  if (p.q8) p.ks = reinterpret_cast<float*>(add(4)), p.vs = reinterpret_cast<float*>(add(4));
+  reserve(&p.flat, p.block_bytes());
+}
+size_t Gpu::kv_more(const KvPool& p, int open) const {
+  size_t n = 0;
+  for (size_t i = 0; p.stride && i < (p.q8 ? 4u : 2u); ++i) n += d->stretches[p.parts + i]->more(open);
+  return n;
+}
+ptrdiff_t Gpu::kv_open(KvPool& p, int open) {
+  if (!p.stride) return 0;
+  CK(cudaDeviceSynchronize());
+  const size_t n = p.q8 ? 4 : 2;
+  const auto at = [&](size_t i) -> Stretch& { return *d->stretches[p.parts + i]; };
+  const auto bytes = [&] {
+    size_t sum = 0;
+    for (size_t i = 0; i < n; ++i) sum += at(i).bytes();
+    return ptrdiff_t(sum);
+  };
+  const ptrdiff_t before = bytes();
+  // 足りなければ、増やす前に戻す
+  try {
+    for (size_t i = 0; i < n; ++i) at(i).grow(open);
+  } catch (const Error&) {
+    for (size_t i = 0; i < n; ++i) at(i).shrink(p.open);
+    throw;
+  }
+  for (size_t i = 0; i < n; ++i) at(i).shrink(open);
+  p.open = open;
+  return bytes() - before;
 }
 static KvArgs args(const KvPool& p, int layer, int window, int first = 0) {
   const size_t rows = p.layer_rows() * layer, scratch = size_t(layer) * p.heads * MAX_BATCH + first;
@@ -1073,10 +1125,16 @@ void Gpu::kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n, i
   });
   LAUNCHED();
 }
+static void copy_layers(uint8_t* to, size_t to_stride, const uint8_t* from, size_t from_stride, size_t bytes, int layers, cudaStream_t s) {
+  const size_t blocks = (bytes / sizeof(uint4) * layers + 255) / 256;
+  k_copy_layers<<<unsigned(std::min<size_t>(blocks, 1024)), 256, 0, s>>>(to, to_stride, from, from_stride, bytes, layers);
+  LAUNCHED();
+}
 void Gpu::kv_copy(const KvPool& p, uint32_t from, uint32_t to) {
   const auto copy = [&](uint8_t* base, size_t row) {
     if (!base || !p.layers) return;
     const size_t block = p.block_rows() * row;
+    if (p.flat) return copy_layers(base + to * block, p.layer_rows() * row, base + from * block, p.layer_rows() * row, block, p.layers, d->s);
     CK(cudaMemcpy2DAsync(base + to * block, p.layer_rows() * row, base + from * block, p.layer_rows() * row, block, p.layers, cudaMemcpyDeviceToDevice, d->s));
   };
   copy(p.k, p.row()), copy(p.v, p.row());
@@ -1096,9 +1154,17 @@ static void kv_parts(const KvPool& p, uint32_t block, F&& f) {
   if (p.q8) part(p.ks, 4), part(p.vs, 4);
 }
 void Gpu::kv_save(const KvPool& p, uint32_t from, uint8_t* to) {
+  if (p.flat) {
+    kv_parts(p, from, [&](uint8_t* v, size_t stride, size_t n, size_t at) { copy_layers(p.flat + at, n, v, stride, n, p.layers, d->s); });
+    return CK(cudaMemcpyAsync(to, p.flat, p.block_bytes(), cudaMemcpyDeviceToHost, d->s));
+  }
   kv_parts(p, from, [&](uint8_t* v, size_t stride, size_t n, size_t at) { CK(cudaMemcpy2DAsync(to + at, n, v, stride, n, p.layers, cudaMemcpyDeviceToHost, d->s)); });
 }
 void Gpu::kv_load(const KvPool& p, const uint8_t* from, uint32_t to) {
+  if (p.flat) {
+    CK(cudaMemcpyAsync(p.flat, from, p.block_bytes(), cudaMemcpyHostToDevice, d->s));
+    return kv_parts(p, to, [&](uint8_t* v, size_t stride, size_t n, size_t at) { copy_layers(v, stride, p.flat + at, n, n, p.layers, d->s); });
+  }
   kv_parts(p, to, [&](uint8_t* v, size_t stride, size_t n, size_t at) { CK(cudaMemcpy2DAsync(v, stride, from + at, n, n, p.layers, cudaMemcpyHostToDevice, d->s)); });
 }
 

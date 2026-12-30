@@ -221,6 +221,7 @@ impl Bench {
             max_picks: 1,
             max_seqs: 1,
             global_blocks: 1,
+            open_blocks: 1,
             local_blocks: 1,
             threads,
             igpu: layers.iter().any(|l| l.place == Place::Ram),

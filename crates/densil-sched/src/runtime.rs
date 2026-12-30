@@ -378,6 +378,7 @@ impl Forecast {
             prefill: if drafts { 3.0 } else { 1.0 } / 64.0,
             draft: drafts,
             streamed: o.streamed,
+            lend: o.adapt,
             ..Default::default()
         };
         let plan = plan(&sizes, budget, request, &calibration)?;
@@ -528,6 +529,7 @@ impl Prepared {
             max_picks: s.picks,
             max_seqs: s.sequences,
             global_blocks: s.global_blocks,
+            open_blocks: s.global_blocks,
             local_blocks: s.local_blocks,
             threads: 1,
             igpu: false,
@@ -578,10 +580,9 @@ impl Prepared {
         Ok(())
     }
 
-    /// 重みを読み込み、計算できる状態にする。`progress` には読み込んだバイト数を渡す。
-    pub fn start(self, config: Config, progress: &mut dyn FnMut(u64)) -> Result<Runtime> {
-        let (s, p) = (self.shape, &self.plan);
-        let native = NativeConfig {
+    fn native(&self, p: &Plan) -> NativeConfig {
+        let s = self.shape;
+        NativeConfig {
             gpu: self
                 .machine
                 .gpu
@@ -593,10 +594,11 @@ impl Prepared {
             max_picks: s.picks,
             max_seqs: s.sequences,
             global_blocks: s.global_blocks,
+            open_blocks: p.open_blocks.first().copied().unwrap_or(s.global_blocks),
             local_blocks: s.local_blocks,
             threads: self.options.threads,
             igpu: !self.options.no_igpu,
-            vram_budget: p.vram.total(),
+            vram_budget: p.vram_peak,
             pinned_budget: p.pinned_pool + p.ram.attn,
             places: p.layers.iter().map(|&p| p as u32).collect(),
             copies: p.copies(),
@@ -605,19 +607,38 @@ impl Prepared {
             states: s.sequences,
             saved_states: p.saved_states,
             saved_blocks: p.saved_blocks,
-        };
+        }
+    }
+
+    /// 重みを読み込み、計算できる状態にする。`progress` には読み込んだバイト数を渡す。
+    pub fn start(mut self, config: Config, progress: &mut dyn FnMut(u64)) -> Result<Runtime> {
+        let s = self.shape;
         // 語彙の準備にも時間がかかるので、重みを読む間に進める
-        let (text, engines) = std::thread::scope(|s| {
-            let text = s.spawn(|| words(&self.file));
+        let (text, engines) = std::thread::scope(|scope| {
+            let text = scope.spawn(|| words(&self.file));
             let small = self.start_small(progress);
             let engines = small.and_then(|small| {
-                let engine = Native::load(&self.file, &native, self.direct(), progress)?;
+                let load = |p: &Plan, progress: &mut dyn FnMut(u64)| {
+                    Native::load(&self.file, &self.native(p), self.direct(), progress)
+                };
+                let engine = match load(&self.plan, progress) {
+                    // KV の大きさを変えられないドライバでは、始めにすべてを確保する。重みはまだ読んでいない
+                    Err(Error::Unsupported(_)) if !self.plan.open_blocks.is_empty() => {
+                        let mut p = self.plan.clone();
+                        p.settle(&self.sizes);
+                        (load(&p, progress)?, Some(p))
+                    }
+                    r => (r?, None),
+                };
                 Ok((small, engine))
             });
             (text.join(), engines)
         });
         let (tokenizer, chat) = text.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-        let (small, mut engine) = engines?;
+        let (small, (mut engine, settled)) = engines?;
+        if let Some(p) = settled {
+            self.forecast.plan = p;
+        }
         let config = Config {
             max_active: s.sequences as usize,
             ..config
@@ -851,12 +872,7 @@ impl Runtime {
             return Ok(());
         };
         t.evict(layers);
-        let ids: Vec<u32> = t.places().iter().map(|&p| p as u32).collect();
-        let (times, read) = (t.predict(MAX_BATCH), t.predict_read());
-        self.engine.set_places(&ids)?;
-        self.sched.times.replace(times);
-        self.sched.times.expect_read(read);
-        Ok(())
+        self.sched.apply_places(&mut self.engine)
     }
 
     /// 空きメモリを 1 秒ごとに調べ、足りなければ段階的に縮小し、余裕が戻れば元に戻す。
@@ -922,12 +938,15 @@ impl Runtime {
                 ram / MIB
             ));
         }
-        let plan = &self.prepared.plan;
-        let resident = plan.count(Place::Resident);
+        let tuner = self.sched.tuner.as_ref();
+        let (resident, spare) = tuner.map_or((0, 0), |t| {
+            let now = t.places().iter().filter(|&&p| p == Place::Resident).count();
+            (now as u32 + evicted, t.spare_layers())
+        });
         let want = match state {
             // 不足が RAM だけなら、VRAM を空けても意味がない
-            Memory::Tight if level == Level::ShrinkVram && plan.backed && vram < 32 * MIB => {
-                (evicted + 1).min(resident)
+            Memory::Tight if level == Level::ShrinkVram && vram < 32 * MIB => {
+                (evicted + 1).min(spare)
             }
             _ if level < Level::ShrinkVram => 0,
             _ => evicted,

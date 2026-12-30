@@ -83,6 +83,9 @@ densil_status densil_saved_data(densil_engine* e, uint32_t part, uint32_t id, vo
 densil_status densil_engine_set_places(densil_engine* e, const uint32_t* places, uint32_t n) {
   return guard([&] { ref(e).set_places(places, n); });
 }
+densil_status densil_engine_set_kv_blocks(densil_engine* e, uint32_t n) {
+  return guard([&] { ref(e).set_kv_blocks(n); });
+}
 densil_status densil_step_wait(densil_engine* e, uint64_t ticket, densil_output* out, float* logits) {
   return guard([&] { ref(e).wait(ticket, out, logits); });
 }

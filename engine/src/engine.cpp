@@ -134,7 +134,9 @@ Engine::Engine(const densil_config& c)
   for (uint32_t i = 0; i < c.n_layer; ++i)
     if (c.layers[i].window) local_window_ = int(c.layers[i].window);
   const bool drafts = !draft_.empty();
-  global_ = {.heads = int(global_kv(c)), .blocks = int(c.global_blocks), .q8 = true, .dim = int(global_dim(c))};
+  const bool fixed = !c.open_blocks || c.open_blocks >= c.global_blocks;
+  kv_blocks_ = fixed ? c.global_blocks : c.open_blocks;
+  global_ = {.heads = int(global_kv(c)), .blocks = int(c.global_blocks), .open = fixed ? 0 : int(kv_blocks_), .q8 = true, .dim = int(global_dim(c))};
   local_ = {.heads = int(c.n_kv_head), .blocks = int(c.local_blocks), .dim = HD_};
   const int dq = draft_q(), dkv = draft_kv(), wide_ff = std::max(FF_, int(dc_.d_ff));
   for (uint32_t i = 0; i < c.n_layer; ++i) {
@@ -247,6 +249,7 @@ Engine::Engine(const densil_config& c)
   const size_t separate = resident + 2 * ring_bytes_;
   if (separate > c.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (the FFN alone needs ", "VRAM の予算を超えます(FFN だけで ") + std::to_string(separate >> 20) + " MiB)");
   vram_used_ = gpu_.commit(c.vram_budget - separate) + separate;
+  open_kv(kv_blocks_);
   carve(T, O, widest, wide_attn, sub);
   for (Layer& l : layers_)
     if (l.place == DENSIL_PLACE_RESIDENT) l.vram = gpu_.alloc(l.ffn.bytes());
@@ -784,15 +787,35 @@ void Engine::set_places(const uint32_t* places, uint32_t n) {
   start_stream();
 }
 
+// グローバル層と、同じ番号を使うドラフターの KV を、n 個のブロックまで使えるようにする。
+void Engine::open_kv(uint32_t n) {
+  KvPool* const all[] = {&global_, &draft_kv_};
+  size_t used = vram_used_;
+  for (const KvPool* p : all) used += gpu_.kv_more(*p, int(n));
+  if (used > c_.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (needs ", "VRAM の予算を超えます(必要 ") + std::to_string(used >> 20) + tr(" MiB, budget ", " MiB、予算 ") + std::to_string(c_.vram_budget >> 20) + " MiB)");
+  for (KvPool* p : all) vram_used_ += size_t(gpu_.kv_open(*p, int(n)));
+}
+void Engine::set_kv_blocks(uint32_t n) {
+  std::lock_guard g(m_);
+  check_idle();
+  if (n == kv_blocks_) return;
+  if (!global_.open || !n || n > c_.global_blocks) fail(DENSIL_INVALID, tr("number of KV blocks", "KV のブロック数"));
+  open_kv(n);
+  kv_blocks_ = n;
+}
+
 void Engine::kv_copy(const uint32_t* gp, uint32_t ng, const uint32_t* lp, uint32_t nl) {
   std::lock_guard g(m_);
   check_idle();
   if ((ng && !gp) || (nl && !lp)) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
-  const auto check = [](const uint32_t* p, uint32_t n, size_t vram, size_t ram) {
-    for (uint32_t i = 0; i < n; ++i)
-      if (std::max(p[2 * i], p[2 * i + 1]) >= vram + ram || std::min(p[2 * i], p[2 * i + 1]) >= vram) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
+  // 番号は、VRAM の vram 個、RAM の ram 個の順。VRAM のうち使えるのは open 個
+  const auto check = [](const uint32_t* p, uint32_t n, size_t open, size_t vram, size_t ram) {
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto [a, b] = std::minmax(p[2 * i], p[2 * i + 1]);
+      if (a >= open || b >= vram + ram || (b >= open && b < vram)) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
+    }
   };
-  check(gp, ng, c_.global_blocks, saved_kv_[0].size()), check(lp, nl, c_.local_blocks, saved_kv_[1].size());
+  check(gp, ng, kv_blocks_, c_.global_blocks, saved_kv_[0].size()), check(lp, nl, c_.local_blocks, c_.local_blocks, saved_kv_[1].size());
   const auto copy = [&](const uint32_t* p, uint32_t n, const KvPool& main, bool draft, int part) {
     const uint32_t vram = uint32_t(main.blocks);
     const size_t own = main.block_bytes();
@@ -878,7 +901,7 @@ void Engine::check_seq(const densil_seq& s, uint32_t length) const {
   for (const Layer& l : layers_) window = std::max(window, l.window);
   const uint32_t lo = s.length + 1 > uint32_t(window) ? s.length + 1 - uint32_t(window) : 0;  // 次のトークンから見える、最も古い位置
   for (uint32_t i = 0; i < n; ++i) {
-    if (s.global_blocks[i] >= c_.global_blocks) fail(DENSIL_INVALID, tr("block number in a global layer", "グローバル層のブロックの番号"));
+    if (s.global_blocks[i] >= kv_blocks_) fail(DENSIL_INVALID, tr("block number in a global layer", "グローバル層のブロックの番号"));
     if (i >= lo / KV_BLOCK ? s.local_blocks[i] >= c_.local_blocks : s.local_blocks[i] >= c_.local_blocks && s.local_blocks[i] != DENSIL_NONE) fail(DENSIL_INVALID, tr("block number in a local layer", "ローカル層のブロックの番号"));
   }
 }
@@ -1615,7 +1638,7 @@ void Engine::commit_draft(const Refs& r, const Act& x, const Span& t, const uint
 
 void Engine::reserve_mtp(const densil_config& c) {
   const size_t T = c.max_batch, d = size_t(D_) * 4;
-  draft_kv_ = {.layers = 1, .heads = int(dc_.n_kv_head), .blocks = int(c.global_blocks), .q8 = true, .dim = HD_};
+  draft_kv_ = {.layers = 1, .heads = int(dc_.n_kv_head), .blocks = int(c.global_blocks), .open = global_.open, .q8 = true, .dim = HD_};
   gpu_.reserve_kv(draft_kv_);
   DraftLayer& l = draft_[0];
   l.attn = {stack(1, 0, {AttnQ, AttnK, AttnV, AttnGate}), stack(1, 0, {AttnOutput})};

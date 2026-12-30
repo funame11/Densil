@@ -9,6 +9,8 @@ use densil_plan::{Calibration, Place, Plan, ReadTime, Sizes, Step};
 
 /// 担当を変えると、先読みした重みを捨てて送り直す。そのために失う秒数。
 const SWITCH_S: f64 = 0.04;
+/// KV に譲った層を VRAM へ戻し、後でまた譲るのにかかる秒数。古い会話の KV を RAM との間で往復させる時間も含む。
+const RETURN_S: f64 = 0.3;
 /// 1 回の実測を係数に反映する割合。
 const RATE: f64 = 0.15;
 /// ステップのうち、転送していた時間がこの割合を超えたら、転送が律速と見なす。
@@ -29,8 +31,13 @@ pub struct Tuner {
     /// 固定する場合の、転送する層の数。
     fixed: Option<u32>,
     streamed: u32,
-    /// VRAM から外している層の数。
+    /// メモリの空きが足りないために、VRAM から外している層の数。
     evicted: u32,
+    /// KV に譲っている層の数。
+    yielded: u32,
+    /// 譲った層を戻さなかったために失った秒数と、それがいくつになったら戻すか。
+    waste: f64,
+    patience: f64,
     /// いまの担当を続けたために失った秒数。
     regret: f64,
     /// 担当を変えた回数。
@@ -50,6 +57,9 @@ impl Tuner {
             fixed,
             streamed: plan.count(Place::Streamed),
             evicted: 0,
+            yielded: 0,
+            waste: 0.0,
+            patience: RETURN_S,
             regret: 0.0,
             changes: 0,
         };
@@ -81,27 +91,102 @@ impl Tuner {
         self.option(self.streamed).to_vec()
     }
 
-    fn with_streamed(&self, streamed: u32) -> Vec<Place> {
+    /// VRAM から外せる層を、外す順に。KV に譲る層が先に来る。
+    fn removable(&self) -> Vec<usize> {
+        let p = &self.plan;
+        let own = |l: &usize| p.layers[*l] == Place::Resident && !p.lent.contains(l);
+        let own = (0..p.layers.len()).filter(own).filter(|_| p.backed);
+        p.lent.iter().copied().chain(own).collect()
+    }
+
+    /// `out` 層を外したときの担当。
+    fn without(&self, streamed: u32, out: u32) -> Vec<Place> {
         let mut v = self.plan.rebalanced(streamed);
-        let resident = (0..v.len()).filter(|&l| self.plan.layers[l] == Place::Resident);
-        let out: Vec<_> = resident.take(self.evicted as usize).collect();
-        out.into_iter().for_each(|l| v[l] = Place::Ram);
+        let all = self.removable().into_iter().take(out as usize);
+        all.for_each(|l| v[l] = Place::Ram);
         v
     }
 
-    /// VRAM から外す層の数を決める。
-    pub fn evict(&mut self, layers: u32) {
-        self.evicted = layers;
+    fn refresh(&mut self) {
+        let out = self.yielded + self.evicted;
         let all = 0..=self.most();
-        self.options = all.map(|k| self.with_streamed(k)).collect();
+        self.options = all.map(|k| self.without(k, out)).collect();
     }
 
-    /// 外している層を VRAM に戻すのに要る量。
+    /// メモリの空きを増やすために、VRAM から外す層の数を決める。KV に譲った層は数えない。
+    pub fn evict(&mut self, layers: u32) {
+        self.evicted = layers;
+        self.refresh();
+    }
+
+    /// あと何層を [`Tuner::evict`] で外せるか。いま外しているものも含む。
+    pub fn spare_layers(&self) -> u32 {
+        (self.removable().len() as u32).saturating_sub(self.yielded)
+    }
+
+    /// [`Tuner::evict`] で外している層を、VRAM に戻すのに要る量。
     pub fn evicted_bytes(&self) -> u64 {
-        let now = self.places();
-        let gone = (0..now.len())
-            .filter(|&l| self.plan.layers[l] == Place::Resident && now[l] != Place::Resident);
+        let all = self.removable().into_iter().skip(self.yielded as usize);
+        let gone = all.take(self.evicted as usize);
         gone.map(|l| self.sizes.ffn[l].native).sum()
+    }
+
+    /// KV に譲っている層の数。
+    pub fn yielded(&self) -> u32 {
+        self.yielded
+    }
+
+    /// `layers` 層を KV に譲る。
+    pub fn give(&mut self, layers: u32) {
+        self.yielded = layers;
+        self.waste = 0.0;
+        self.moved = true;
+        self.refresh();
+    }
+
+    /// 0 層、1 層、… を譲ったときに使える KV のブロックの数。譲る層がなければ空。
+    pub fn open_blocks(&self) -> &[u32] {
+        &self.plan.open_blocks
+    }
+
+    /// VRAM の KV を減らしても、残せる会話の量が変わらないか。
+    pub fn keeps_all(&self) -> bool {
+        self.plan.keeps_all
+    }
+
+    /// KV が `blocks` 個を使うために、譲る層の数。
+    pub fn needed(&self, blocks: u32) -> u32 {
+        let all = self.open_blocks();
+        let n = all.partition_point(|&n| n < blocks);
+        n.min(all.len().saturating_sub(1)) as u32
+    }
+
+    /// `to` 層まで戻せるのに譲ったままで、T トークンのステップを 1 回計算する。もう戻すべきなら真。
+    ///
+    /// 失った時間の合計が、戻してまた譲る手間を超えたときにだけ戻す。短い会話が続くときの損も、長い会話へすぐに
+    /// 戻るときの損も、最善の倍までに収まる。
+    pub fn should_return(&mut self, to: u32, tokens: usize) -> bool {
+        let t = tokens as f64;
+        let less = self.without(self.streamed.min(self.most()), to + self.evicted);
+        let best = self.plan.step(&self.sizes, &self.live, &less, t).step_s;
+        self.waste += (self.time(self.streamed, t) - best).max(0.0);
+        self.waste >= self.patience
+    }
+
+    /// 戻せなかった。しばらく試さない。
+    pub fn put_off(&mut self) {
+        self.waste = 0.0;
+        self.patience *= 2.0;
+    }
+
+    #[cfg(test)]
+    pub fn set_patience(&mut self, seconds: f64) {
+        self.patience = seconds;
+    }
+
+    /// 戻すかどうかを、初めから考え直す。
+    pub fn no_waste(&mut self) {
+        self.waste = 0.0;
     }
 
     fn most(&self) -> u32 {
@@ -258,6 +343,7 @@ mod tests {
             state: 0,
             block: [0; 2],
             blocks: [0; 2],
+            growing: densil_plan::layout::Growing::default(),
         };
         let b = Budget {
             vram: 7_300_000_000,
@@ -386,5 +472,50 @@ mod tests {
         let gone = |x| tuner.places().iter().filter(|&&p| p == x).count() as u32;
         assert_eq!(gone(Place::Resident), p.count(Place::Resident) - 4);
         assert!(tuner.predict(8)[7] > before);
+    }
+
+    /// KV に譲る層と、空きを作るために外す層は重ならず、譲っただけなら空きの不足とは数えない。
+    #[test]
+    fn yielded_layers_leave_first() {
+        let c = Calibration::example();
+        let (mut p, s) = setup(&c);
+        let own = |p: &Plan| {
+            let all = (0..52).filter(|&l| p.layers[l] == Place::Resident);
+            all.collect::<Vec<_>>()
+        };
+        let resident = own(&p);
+        p.lent = resident[3..6].to_vec();
+        p.open_blocks = vec![64, 180, 290, 400];
+        p.backed = true;
+        let mut t = Tuner::new(&c, &p, &s, None);
+        let needed = |t: &Tuner, n: &[u32]| n.iter().map(|&n| t.needed(n)).collect::<Vec<_>>();
+        assert_eq!(needed(&t, &[1, 64, 65, 290, 291, 999]), [0, 0, 1, 2, 3, 3]);
+        t.give(2);
+        t.evict(2);
+        let gone = |t: &Tuner| {
+            let now = t.places();
+            let all = resident.iter().filter(|&&l| now[l] != Place::Resident);
+            all.copied().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            gone(&t),
+            [resident[0], resident[3], resident[4], resident[5]]
+        );
+        assert_eq!((t.yielded(), t.evicted()), (2, 2));
+        assert_eq!(t.evicted_bytes(), 2 * FFN);
+        assert_eq!(t.spare_layers() as usize, resident.len() - 2);
+        t.evict(0);
+        assert_eq!((gone(&t).len(), t.evicted_bytes()), (2, 0));
+        // 失った時間が手間を超えるまでは戻さない
+        let lost = t.time(t.streamed, 8.0) - {
+            let less = t.without(t.streamed, 0);
+            t.plan.step(&t.sizes, &t.live, &less, 8.0).step_s
+        };
+        assert!(lost > 0.0);
+        let steps = (1..10_000).find(|_| t.should_return(0, 8)).unwrap();
+        assert!((f64::from(steps) - RETURN_S / lost).abs() < 1.5, "{steps}");
+        t.put_off();
+        let more = (1..10_000).find(|_| t.should_return(0, 8)).unwrap();
+        assert!(more > 2 * steps - 3, "{more}");
     }
 }
