@@ -1,6 +1,6 @@
 <sub><a href="../ABI.md">English</a> · <b>日本語</b></sub>
 
-# C ABI v12
+# C ABI v13
 
 Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/densil_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -69,7 +69,7 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 2. テンソルごとに `tensor_begin` → 書き込み → 同じ領域を渡して `tensor_commit`。順序は自由で、すべて 1 度ずつ渡す。いくつ同時に開いてもよく、書くのはどのスレッドでもよいが、2 つの関数は 1 つのスレッドから呼ぶ。内蔵 GPU の準備はその裏で進むので、`info` には `ready` の後に載る
 3. `ready`
 4. ステップごとに `submit` →(`n_masks` が 1 以上なら `mask`)→ `wait` →(KV に残すなら `commit`)。長い入力は、代わりに `read_submit` →(`mask`)→ `wait` で読める
-5. ステップの間に、必要なら `draft_run`、`kv_copy`、`set_places`
+5. ステップの間に、必要なら `draft_run`、`kv_copy`、`set_places`、`set_kv_blocks`
 6. `destroy`。いつでも呼べる。投入済みのステップがあれば、終わるのを待つ
 
 同時に投入できるのは、ステップと `read_submit` を合わせて 1 つ。順序を誤ると `DENSIL_INVALID` を返し、状態は変わらない。
@@ -83,6 +83,18 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 - ローカル層の範囲から完全に外れた位置は `DENSIL_NONE` でよい。範囲は、本体とドラフターの `window` の大きいほうで決まる。
 - 複数の系列が同じブロックを読んでよい。書き込む先が共有されていないことは、呼び出し側が保証する。
 - ブロックの番号は、VRAM の `global_blocks`(`local_blocks`)個、RAM の `saved_global_blocks`(`saved_local_blocks`)個の順に続く。`densil_kv_copy` で、ドラフターの KV も含めて中身を写す。組の少なくとも一方は VRAM のブロックにする。RAM のブロックは控えで、計算には直接使えない。1 つずつ、初めて使うときに確保する。`densil_saved_data` は、RAM に置いたブロックや状態の中身の場所を返す。ファイルに残すのに使う。中身の並びは、同じモデル、同じドラフター、同じ版の間でだけ通じる。
+
+### 途中で変えられる KV の大きさ
+
+`densil_config.open_blocks` に `global_blocks` より小さい数を渡すと、始めはその数だけに VRAM を割り当てる。`densil_engine_set_kv_blocks(n)` で、使えるブロックを番号 `[0, n)` に変える。
+
+- 番地は、始めに `global_blocks` 個分を取る。増減しても番地は変わらないので、残るブロックの中身と計算の結果も変わらない。
+- 減らすと、`n` 以上の番号の中身は失われる。要るものは、先に `kv_copy` で移しておく。
+- `n` 以上の番号は、計算にも `kv_copy` にも使えない。RAM のブロックの番号は、`n` によらず `global_blocks` から始まる。
+- VRAM は 2 MiB 単位で割り当てる。1 度に増やした分は、その全体が要らなくなったときに返る。増やしたときと同じ区切りで減らせば、すべて返る。
+- VRAM の予算を超えるか、確保できなければ、`DENSIL_NO_MEMORY` を返して元のままにする。先に `set_places` で FFN を外せば、その分を使える。
+- ローカル層の KV は変えられない。`MTP` の KV は一緒に変わる。
+- GPU のドライバが対応していなければ、`create` が `DENSIL_UNSUPPORTED` を返す。
 
 ## 線形 Attention の状態
 

@@ -15,8 +15,8 @@ use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use densil_core::{Error, Result, pick, tr};
 use densil_engine::{
-    Backend, Commit, Draft, Interrupt, Lattice, Limits, NONE, Output, Pick, Read, Sampling,
-    SeqView, Step, Token,
+    Backend, Commit, Draft, Interrupt, KV_BLOCK, Lattice, Limits, NONE, Output, Pick, Read,
+    Sampling, SeqView, Step, Token,
 };
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
@@ -305,6 +305,10 @@ impl Scheduler {
     pub fn kv_used(&self) -> (usize, usize) {
         self.kv.used()
     }
+    /// いま VRAM を割り当ててある、グローバル層の KV のブロックの数。
+    pub fn kv_open(&self) -> u32 {
+        self.kv.open_blocks()
+    }
     /// 残した KV をファイルにも書く。[`Kv::attach`] と同じ。
     pub fn attach(
         &mut self,
@@ -425,6 +429,7 @@ impl Scheduler {
         self.reap(b, &mut events)?;
         self.preempt(b)?;
         self.admit(b)?;
+        self.make_room(None, b)?;
         for a in &mut self.active {
             let j = &mut a.job;
             let n = self.kv.join(&mut a.track, &j.tokens, &j.loose, b)?;
@@ -541,6 +546,101 @@ impl Scheduler {
         Ok(a.job)
     }
 
+    /// 決まっている担当を、計算エンジンと時間の見込みに反映する。
+    pub fn apply_places(&mut self, b: &mut dyn Backend) -> Result<()> {
+        let Some(t) = &self.tuner else { return Ok(()) };
+        let ids: Vec<u32> = t.places().iter().map(|&p| p as u32).collect();
+        let (times, read) = (t.predict(self.limits.max_batch), t.predict_read());
+        b.set_places(&ids)?;
+        self.times.replace(times);
+        self.times.expect_read(read);
+        Ok(())
+    }
+
+    /// 進行中のものと、これから始める長さ `next` の入力が、次のステップまでに使う KV のブロックの数。
+    fn wanted(&self, next: Option<usize>) -> u32 {
+        // 1 ステップで増える分と、つなぐときに一時的に要る 1 つを足す
+        let more = self.limits.max_batch as usize;
+        let blocks = |n: usize| (n + more).div_ceil(KV_BLOCK as usize) as u32 + 1;
+        let all = self.active.iter().map(|a| a.job.tokens.len());
+        let sum: u32 = all.chain(next).map(blocks).sum();
+        let stuck = match &self.tuner {
+            Some(t) if !t.keeps_all() => self.kv.stuck(),
+            _ => 0,
+        };
+        (sum + stuck).min(self.limits.global_blocks)
+    }
+
+    /// KV が足りなくなる前に、FFN の層を RAM へ移して、VRAM を譲らせる。
+    fn make_room(&mut self, next: Option<usize>, b: &mut dyn Backend) -> Result<()> {
+        if self.kv.open_blocks() == self.limits.global_blocks {
+            return Ok(());
+        }
+        let want = self.wanted(next);
+        let Some(t) = &mut self.tuner else {
+            return Ok(());
+        };
+        if want <= self.kv.open_blocks() || t.open_blocks().is_empty() {
+            return Ok(());
+        }
+        let (from, to) = (t.yielded(), t.needed(want));
+        let steps = t.open_blocks()[from.min(to) as usize..=to as usize].to_vec();
+        if to > from {
+            t.give(to);
+            self.apply_places(b)?;
+        }
+        // 1 段ずつ増やすと、後で同じ区切りで返せる
+        for n in steps {
+            if n <= self.kv.open_blocks() {
+                continue;
+            }
+            // ほかのアプリが先に使ったのかもしれない。いまある分で足りる間は続ける
+            if b.set_kv_blocks(n).is_err() {
+                break;
+            }
+            self.kv.unfold(n);
+        }
+        Ok(())
+    }
+
+    /// 会話が短くなって KV が余っていれば、VRAM を FFN に戻す。T トークンのステップを計算する直前に呼ぶ。
+    fn give_back(&mut self, tokens: usize, b: &mut dyn Backend) -> Result<()> {
+        // すぐにまた譲ることにならないだけの余裕
+        const SPARE: u32 = 8;
+        if self.tuner.as_ref().is_none_or(|t| t.yielded() == 0) {
+            return Ok(());
+        }
+        let want = (self.wanted(None) + SPARE).min(self.limits.global_blocks);
+        let Some(t) = &mut self.tuner else {
+            return Ok(());
+        };
+        let (from, to) = (t.yielded(), t.needed(want));
+        if to >= from {
+            t.no_waste();
+            return Ok(());
+        }
+        if !t.should_return(to, tokens) {
+            return Ok(());
+        }
+        let (n, whole) = (t.open_blocks()[to as usize], t.keeps_all());
+        let active = self.active.iter_mut().map(|a| &mut a.track);
+        if !self.kv.fold(n, active, whole, b)? {
+            t.put_off();
+            return Ok(());
+        }
+        b.set_kv_blocks(n)?;
+        t.give(to);
+        if self.apply_places(b).is_err() {
+            // 空いた VRAM を、ほかのアプリが使った。外したまま続ける
+            if let Some(t) = &mut self.tuner {
+                t.give(from);
+                t.put_off();
+            }
+            self.apply_places(b)?;
+        }
+        Ok(())
+    }
+
     /// 受け付けた順に始める。先頭が始められなければ、後ろを先に通さずに待つ。
     fn admit(&mut self, b: &mut dyn Backend) -> Result<()> {
         while self.active.len() < self.max_active() {
@@ -549,13 +649,14 @@ impl Scheduler {
                 break;
             }
             let Some(j) = self.waiting.front() else { break };
-            let need = self.reserve(j);
+            let (need, next) = (self.reserve(j), j.tokens.len());
             let capacity = self.kv.capacity();
             let used = self.active.iter().map(|a| self.reserve(&a.job));
             let sum = used.fold(need, |a, b| (a.0 + b.0, a.1 + b.1));
             if sum.0 > capacity.0 || sum.1 > capacity.1 || self.worth_waiting() {
                 break;
             }
+            self.make_room(Some(next), b)?;
             let mut job = self.waiting.pop_front().expect("just checked");
             let tracks = self.active.iter().map(|a| &a.track);
             // 使い回さない設定では、一致する部分のない入力として扱う
@@ -868,6 +969,7 @@ impl Scheduler {
                 }
             }
         }
+        self.give_back(tokens.len(), b)?;
         let seqs: Vec<SeqView> = parts
             .iter()
             .map(|p| self.active[p.at].track.view())

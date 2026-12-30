@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 12;
+pub const ABI_VERSION: u32 = 13;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -125,7 +125,8 @@ pub struct Config {
     /// KV のブロックを RAM に置く数。
     pub saved_global_blocks: u32,
     pub saved_local_blocks: u32,
-    pub reserved: u32,
+    /// 始めに VRAM を割り当てる、グローバル層のブロックの数。0 なら全部で、実行中に変えられない。
+    pub open_blocks: u32,
 }
 
 #[repr(C)]
@@ -393,6 +394,7 @@ api! {
     state_copy = b"densil_state_copy\0": fn(E, *const u32, u32) -> Status;
     saved_data = b"densil_saved_data\0": fn(E, u32, u32, *mut *mut c_void, *mut u64) -> Status;
     set_places = b"densil_engine_set_places\0": fn(E, *const u32, u32) -> Status;
+    set_kv_blocks = b"densil_engine_set_kv_blocks\0": fn(E, u32) -> Status;
     set_igpu_share = b"densil_engine_set_igpu_share\0": fn(E, f32, f32) -> Status;
     info = b"densil_engine_info\0": fn(E, *mut Info) -> Status;
     stats = b"densil_engine_stats\0": fn(E, *mut Stats) -> Status;

@@ -45,6 +45,10 @@ pub struct MockBackend {
     /// そのうち、まとめて読んだもの。
     pub reads: Vec<u32>,
     pub places: Vec<u32>,
+    /// いま使える、グローバル層のブロックの数。
+    pub open: u32,
+    /// 差し替えると、VRAM が足りないときを試せる。これより多くは増やせない。
+    pub most: u32,
 }
 
 #[derive(Default)]
@@ -114,6 +118,8 @@ impl MockBackend {
             batches: Vec::new(),
             reads: Vec::new(),
             places: Vec::new(),
+            open: limits.open_blocks,
+            most: limits.global_blocks,
         }
     }
 
@@ -191,6 +197,7 @@ impl MockBackend {
     /// KV の 1 つの位置に書く。
     fn put(&mut self, p: u32, [g, l]: [u32; 2], value: Option<(u32, u32)>) {
         let at = (p % KV_BLOCK) as usize;
+        assert!(g < self.open, "block {g} has no memory");
         self.global[g as usize][at] = value;
         self.local[l as usize][at] = value;
     }
@@ -464,12 +471,25 @@ impl Backend for MockBackend {
 
     fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()> {
         let l = self.limits;
-        for (part, pool, pairs, vram) in [
-            (Part::Global, &mut self.global, global, l.global_blocks),
-            (Part::Local, &mut self.local, local, l.local_blocks),
+        for (part, pool, pairs, open, vram) in [
+            (
+                Part::Global,
+                &mut self.global,
+                global,
+                self.open,
+                l.global_blocks,
+            ),
+            (
+                Part::Local,
+                &mut self.local,
+                local,
+                l.local_blocks,
+                l.local_blocks,
+            ),
         ] {
             for &[from, to] in pairs {
-                if from.max(to) as usize >= pool.len() || from.min(to) >= vram {
+                let (a, b) = (from.min(to), from.max(to));
+                if b as usize >= pool.len() || a >= open || (open..vram).contains(&b) {
                     return Err(Error::invalid(pick(
                         "number of the block to copy",
                         "写すブロックの番号",
@@ -549,6 +569,18 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    fn set_kv_blocks(&mut self, n: u32) -> Result<()> {
+        if n == 0 || n > self.most.min(self.limits.global_blocks) {
+            return Err(Error::Engine("no memory".into()));
+        }
+        // 返した分の中身は残らない
+        for b in &mut self.global[n.min(self.open) as usize..self.limits.global_blocks as usize] {
+            b.fill(None);
+        }
+        self.open = n;
+        Ok(())
+    }
+
     fn interrupter(&self) -> Arc<dyn Interrupt> {
         self.interrupted.clone()
     }
@@ -571,6 +603,7 @@ mod tests {
         max_picks: 4,
         max_seqs: 2,
         global_blocks: 4,
+        open_blocks: 4,
         local_blocks: 4,
         window: 100,
         states: 0,

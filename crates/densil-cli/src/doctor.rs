@@ -297,6 +297,14 @@ fn show(p: &Prepared) {
         s.global_blocks,
         s.local_blocks
     );
+    if let Some(&open) = plan.open_blocks.first() {
+        say!(
+            "          VRAM starts with room for {} tokens. Longer conversations take over up to {} FFN layers",
+            "          VRAM には、始めは {} トークン分だけを置く。会話が伸びたら、FFN を {} 層まで RAM へ移して増やす",
+            open * 256,
+            plan.lent.len()
+        );
+    }
     say!(
         "Estimate  {:.0} ms for a step of {} tokens ({})",
         "予測      {1} トークンのステップ {0:.0} ms({2})",

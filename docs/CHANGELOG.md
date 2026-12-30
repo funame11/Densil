@@ -7,6 +7,8 @@
 - **Muse Glimmer can reason again when a tool name starts with "s".** With a tool such as `search_files`, it was kept from starting its reasoning and answered right away. Replies now take longer when it reasons; use `reasoning_effort` to limit that.
 - **Tool calls and JSON output are no longer slow in the background on Windows.** When Densil was not started from the app in use, for example by another program, Windows held back the work that checks the output format. Replies with tools now take about as long as when Densil runs in the foreground (4.3 seconds instead of 7.0 for a 70-token reply). The replies do not change.
 - **`reasoning_effort: "none"` works with Muse Glimmer.** It answers without reasoning. It used to return an error, as did `minimal`, which now means `low`.
+- **A large context limit slows down short chats less.** The KV cache now takes VRAM only as a conversation grows. The rest of the VRAM holds more FFN layers, which move to RAM one at a time when a conversation gets longer, and come back when chats are short again. The replies do not change. In short chats, Muse Glimmer generates 6–8% faster with `-c 131072` and 9–15% faster with `-c 262144`. RAM use grows with the limit: up to 0.7 GiB more with `-c 131072` and 1.6 GiB more with `-c 262144`.
+- For developers: the engine ABI is now 13.
 
 ## 0.2.2 (2026-12-29)
 

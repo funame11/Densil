@@ -77,6 +77,7 @@ class Engine {
   void saved_data(uint32_t part, uint32_t id, void** data, uint64_t* bytes);
 
   void set_places(const uint32_t* places, uint32_t n);
+  void set_kv_blocks(uint32_t n);
   void set_igpu_share(float gate_up, float down);
   densil_info info() const;
   densil_stats stats();
@@ -243,6 +244,7 @@ class Engine {
 
   // --- VRAM ---
   size_t vram_used_ = 0, ram_used_ = 0;
+  uint32_t kv_blocks_ = 0;  // VRAM を割り当ててある、グローバル層のブロックの数
   Act x_{};
   float *ctl_ = nullptr, *h_, *tmp_, *qkvg_, *q_, *att_, *f_, *gu_, *p_, *raw_, *logits_, *out_norm_;
   uint8_t *head_at_, *sampler_, *ring_[2]{};
@@ -310,6 +312,7 @@ class Engine {
   std::future<void> igpu_open_;  // 準備は、重みの読み込みと並行に進める。ready が待つ
   std::unique_ptr<Igpu> unused_igpu_;  // 準備に失敗したもの
   std::atomic<uint32_t> shared_{0};    // 内蔵 GPU と共有し終えた層の数
+  void open_kv(uint32_t n);
   void open_igpu();
   void wait_shared(uint32_t layer);
   void place(const densil_tensor& t, void* dst);

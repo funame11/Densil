@@ -224,6 +224,7 @@ struct Options {
   bool igpu = true, draft = false, movable = false;  // movable なら、重みの写しを RAM と固定メモリの両方に置く
   int format = 0;                                    // 行列の形式。0 はすべて INT4_GROUP、1 はすべて Q4_K、2 は行列ごとに交互
   uint64_t vram = 1 << 28, pinned = 1 << 26;
+  uint32_t open = 0;  // 始めに割り当てる KV のブロックの数
 };
 
 // places は層ごとの FFN の担当。G は常駐、S は転送、R は RAM。小文字なら Attention を転送する
@@ -239,7 +240,7 @@ struct Handle {
     const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS, DENSIL_DRAFT_DFLASH2, 0};
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
-    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.saved_global_blocks = c.saved_local_blocks = 2, c.threads = 4, c.use_igpu = o.igpu, c.max_read = 256;
+    c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.saved_global_blocks = c.saved_local_blocks = 2, c.open_blocks = o.open, c.threads = 4, c.use_igpu = o.igpu, c.max_read = 256;
     c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP;
     c.features = DENSIL_MODEL_EMBED_NORM | DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM | DENSIL_MODEL_POST_NORM;
     c.vram_budget = o.vram, c.pinned_budget = o.pinned, c.layers = ls.data(), c.draft = o.draft ? &d : nullptr;
@@ -555,6 +556,33 @@ TEST(Engine, BlocksComeBackFromRam) {
     EXPECT_EQ(densil_kv_copy(h.e, bad.data(), 1, nullptr, 0), DENSIL_INVALID);
     EXPECT_EQ(densil_kv_copy(h.e, nullptr, 0, bad.data(), 1), DENSIL_INVALID);
   }
+}
+
+// KV の VRAM を途中で増やしても減らしても、残した部分の中身と計算の結果は変わらない。
+TEST(Engine, TheCacheGrowsAndShrinks) {
+  Handle all("GSRG", {.draft = true}), h("GSRG", {.draft = true, .open = 2});
+  const auto t = text(CONTEXT, 1);
+  Seq want, got;
+  for (Seq* q : {&want, &got}) q->g = {0, 1, 5}, q->l = {3, 0, 1};
+  const auto to = [&](uint32_t n) { return std::vector<uint32_t>(t.begin(), t.begin() + n); };
+  const auto same = [&](uint32_t n) { return equal(h.run(got, to(n), {16, 7}), all.run(want, to(n), {16, 7})); };
+  EXPECT_TRUE(same(512));
+  const uint32_t next[] = {2, 0}, ram[] = {0, Handle::BLOCKS};
+  EXPECT_EQ(densil_kv_copy(h.e, next, 1, nullptr, 0), DENSIL_INVALID) << "割り当てる前の番号は使えない";
+  EXPECT_EQ(densil_kv_copy(h.e, next + 1, 0, nullptr, 0), DENSIL_OK);
+  Handle::ok(densil_engine_set_kv_blocks(h.e, 8));
+  EXPECT_TRUE(same(700));
+  EXPECT_TRUE(h.draft({got}, {5}) == all.draft({want}, {5}));
+  // 後ろのブロックを前へ移してから減らす
+  Handle::ok(densil_kv_copy(h.e, ram, 1, nullptr, 0));
+  const uint32_t moves[] = {5, 2};
+  Handle::ok(densil_kv_copy(h.e, moves, 1, nullptr, 0));
+  Handle::ok(densil_engine_set_kv_blocks(h.e, 3));
+  got.g = {0, 1, 2};
+  EXPECT_TRUE(h.draft({got}, {5}) == all.draft({want}, {5}));
+  EXPECT_TRUE(same(CONTEXT));
+  for (const uint32_t bad : {0u, Handle::BLOCKS + 1}) EXPECT_EQ(densil_engine_set_kv_blocks(h.e, bad), DENSIL_INVALID);
+  EXPECT_EQ(densil_engine_set_kv_blocks(all.e, 4), DENSIL_INVALID) << "始めにすべて確保したら変えられない";
 }
 
 TEST(Engine, PrefillWithoutOutputs) {
