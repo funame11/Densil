@@ -365,8 +365,13 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(matches!(render(t, json!([])), Err(Error::Invalid(_))));
         assert!(start.elapsed().as_secs() < 30);
-        let t = "{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}";
-        assert!(render(t, json!([])).is_err());
+        // 500 段で止まるまでに、最適化しないビルドでは 2 MiB 近くを使う。最適化すれば 512 KiB で足りる
+        let big = std::thread::Builder::new().stack_size(8 << 20);
+        let deep = big.spawn(|| {
+            let t = "{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}";
+            assert!(render(t, json!([])).is_err());
+        });
+        deep.unwrap().join().unwrap();
     }
 
     #[test]
