@@ -546,6 +546,20 @@ impl Scheduler {
         Ok(a.job)
     }
 
+    /// RAM に移してよい KV のブロックの数と、そのうちもうメモリを確保してある数。
+    pub fn saved_room(&self) -> ([u32; 2], [u32; 2]) {
+        self.kv.saved_room()
+    }
+
+    /// RAM に移してよい KV のブロックの数を変える。`whole` は、VRAM の KV を減らしても、残せる会話の量が
+    /// 変わらないか。
+    pub fn save_up_to(&mut self, n: [u32; 2], whole: bool) {
+        self.kv.save_up_to(n);
+        if let Some(t) = &mut self.tuner {
+            t.set_keeps_all(whole);
+        }
+    }
+
     /// 決まっている担当を、計算エンジンと時間の見込みに反映する。
     pub fn apply_places(&mut self, b: &mut dyn Backend) -> Result<()> {
         let Some(t) = &self.tuner else { return Ok(()) };
@@ -1032,7 +1046,7 @@ impl Scheduler {
         for (p, path) in parts.iter().zip(&taken) {
             let t = &mut self.active[p.at].track;
             self.kv.grow(t, t.len() + path.len(), b)?;
-            saves.push(self.kv.save(t, path.len()));
+            saves.push(self.kv.save(t, path.len(), b));
         }
         let commits: Vec<_> = parts
             .iter()
@@ -1075,7 +1089,7 @@ impl Scheduler {
             }
             let t = &mut a.track;
             self.kv.grow(t, t.len() + p.chain, b)?;
-            saves.push(self.kv.save(t, p.chain));
+            saves.push(self.kv.save(t, p.chain, b));
         }
         let commits: Vec<_> = parts
             .iter()

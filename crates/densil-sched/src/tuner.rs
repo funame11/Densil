@@ -154,6 +154,11 @@ impl Tuner {
         self.plan.keeps_all
     }
 
+    /// RAM に残せる量が変わった。
+    pub fn set_keeps_all(&mut self, yes: bool) {
+        self.plan.keeps_all = yes;
+    }
+
     /// KV が `blocks` 個を使うために、譲る層の数。
     pub fn needed(&self, blocks: u32) -> u32 {
         let all = self.open_blocks();
