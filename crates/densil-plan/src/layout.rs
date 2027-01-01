@@ -312,6 +312,11 @@ impl Sizes {
         self.kv + self.work + self.weights()
     }
 
+    /// RAM に移した KV のブロック `n` 個(グローバル層、ローカル層)の大きさ。
+    pub fn saved(&self, n: [u32; 2]) -> u64 {
+        (0..2).map(|k| u64::from(n[k]) * self.block[k]).sum()
+    }
+
     /// Attention と出力ヘッド。
     pub fn tier2(&self) -> u64 {
         self.attn_total + self.head

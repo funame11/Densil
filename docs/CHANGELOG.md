@@ -2,6 +2,12 @@
 
 # Changelog
 
+## Unreleased
+
+- **Long conversations are no longer read again when little RAM is free.** If there was too little at startup (17 GiB or less with Muse Glimmer), conversations could not move to RAM and were not saved to disk either, so every short request in between made Densil read the whole conversation again. At 80,000 tokens, that takes over 5 minutes each time. Room for one conversation is now set aside first; with Muse Glimmer, 13 GiB of free RAM is enough. With less than that, conversations are written to disk before they are dropped.
+- **Densil says at startup when there is not enough RAM to keep a conversation,** and how much more to free.
+- **RAM that becomes free later is used for conversations too.** The amount used to be set at startup and stayed the same until Densil was restarted.
+
 ## 0.2.3 (2026-12-30)
 
 Tool calls work better with Muse Glimmer, and short chats stay fast with a large context limit. Models set up with 0.2.0 or later keep working as they are. Conversations saved to disk by 0.2.2 are read again once.

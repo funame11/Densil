@@ -31,8 +31,11 @@ struct Pool {
     /// `vram` のうち、使える数。番号は先頭から続く。
     open: u32,
     free: Vec<u32>,
-    /// RAM の空き。
+    /// RAM の空き。まだ使ったことのないものは、番号の大きい順に、先のほうに並ぶ。
     spare: Vec<u32>,
+    /// RAM の領域のうち、使ってよい数と、使ったことのある数。メモリは、初めて使うときに確保される。
+    kept: u32,
+    warm: u32,
 }
 
 impl Pool {
@@ -43,7 +46,23 @@ impl Pool {
             open,
             free: (0..open).rev().collect(),
             spare: (vram..vram + ram).rev().collect(),
+            kept: ram,
+            warm: 0,
         }
+    }
+    /// RAM の空きを 1 つ取り出す。
+    fn take_ram(&mut self) -> Option<u32> {
+        let b = self.spare.pop()?;
+        self.warm = self.warm.max(b - self.vram + 1);
+        Some(b)
+    }
+    /// RAM の領域を `n` 個まで使う。もう使ったことのあるものは減らせない。
+    fn keep(&mut self, n: u32) {
+        let n = n.clamp(self.warm, self.refs.len() as u32 - self.vram);
+        let (now, end) = (self.vram + self.kept, self.vram + n);
+        self.spare.retain(|&b| b < end);
+        self.spare.splice(0..0, (now..end).rev());
+        self.kept = n;
     }
     fn alloc(&mut self) -> Option<u32> {
         let b = self.free.pop()?;
@@ -294,8 +313,8 @@ impl Kv {
         let l = self.limits;
         let local = l.window > 0;
         // 状態の 1 つは、会話を残すのに使う
-        if l.saved_blocks[0] == 0
-            || (local && l.saved_blocks[1] == 0)
+        if self.global.spare.is_empty()
+            || (local && self.local.spare.is_empty())
             || (self.linear() && l.saved_states < 2)
         {
             return Ok(false);
@@ -303,7 +322,7 @@ impl Kv {
         self.clear();
         let mut desk = [NONE; 3];
         let take = |p: &mut Pool| {
-            let b = p.spare.pop().expect("nothing is saved yet");
+            let b = p.take_ram().expect("nothing is saved yet");
             p.refs[b as usize] = 1;
             b
         };
@@ -384,6 +403,38 @@ impl Kv {
         d.plan = Some(plan);
         self.disk = Some(d);
         r.map(|_| more)
+    }
+
+    /// 捨てようとしている系列 `i` を、価値があればファイルに残す。RAM に移す場所がなくても、会話を失わないようにする。
+    ///
+    /// 書けなくても、捨てることはできる。書けないことは、次に [`Kv::keep`] を呼んだときに分かる。
+    fn rescue(&mut self, i: usize, b: &mut dyn Backend) {
+        // ファイルから読んでいる間は書かない。その前に書いてある
+        let Some(mut d) = self.disk.take() else {
+            return;
+        };
+        d.plan = None;
+        if self.worth_keeping(&d.store, d.done).contains(&i) {
+            while matches!(self.keep_one(&mut d, i, b), Ok(false)) {}
+        }
+        self.disk = Some(d);
+    }
+
+    /// 長さ `n` の系列を読み戻すと、手元のものを捨てることになるなら、先にすべて書く。
+    fn rescue_all(&self, d: &mut Disk, n: usize, b: &mut dyn Backend) {
+        let all = n.div_ceil(BLOCK);
+        let local = all - self.limits.first_local(n as u32);
+        let fits = |p: &Pool, n: usize| n <= p.free.len() + p.spare.len();
+        let roomy = match self.linear() {
+            true => !self.saved.free.is_empty(),
+            false => fits(&self.local, local),
+        };
+        if roomy && fits(&self.global, all) {
+            return;
+        }
+        for i in self.worth_keeping(&d.store, d.done) {
+            while matches!(self.keep_one(d, i, b), Ok(false)) {}
+        }
     }
 
     /// 系列に足りないものを 1 つ書く。そろって目次も書いたら `true`。
@@ -558,6 +609,20 @@ impl Kv {
         p.open = p.open.max(n);
     }
 
+    /// RAM に移してよいブロックの数と、そのうちもうメモリを確保してある数(グローバル層、ローカル層)。
+    pub fn saved_room(&self) -> ([u32; 2], [u32; 2]) {
+        let (g, l) = (&self.global, &self.local);
+        ([g.kept, l.kept], [g.warm, l.warm])
+    }
+
+    /// RAM に移してよいブロックの数を変える。もうメモリを確保してあるものは減らせない。
+    pub fn save_up_to(&mut self, n: [u32; 2]) {
+        self.global.keep(n[0]);
+        self.local.keep(n[1]);
+        // 確保できなくて諦めていても、もう 1 度試す
+        self.full = false;
+    }
+
     /// 過去の系列だけが使う VRAM のブロックのうち、RAM に移す場所がない数。
     pub fn stuck(&self) -> u32 {
         let spare = if self.full {
@@ -603,7 +668,9 @@ impl Kv {
         }
         while self.global.used() > n as usize {
             // 短い系列も、VRAM が足りないわけではないので捨てない
-            if !self.stow(Kind::Global, 0, b) && !(drop && !self.full && self.evict(Kind::Global)) {
+            if !self.stow(Kind::Global, 0, b)
+                && !(drop && !self.full && self.evict(Kind::Global, b))
+            {
                 return Ok(false);
             }
         }
@@ -647,7 +714,7 @@ impl Kv {
 
     /// 途中の長さから続けるためのブロックを残すか。RAM に移せなければ、すぐに捨てることになる。
     fn pins(&self) -> bool {
-        !self.linear() && self.limits.window > 0 && self.limits.saved_blocks[1] > 0
+        !self.linear() && self.limits.window > 0 && self.local.kept > 0
     }
 
     /// 途中の長さから続けられるか。
@@ -781,11 +848,14 @@ impl Kv {
         d.plan = None;
         d.store.touch(prompt);
         let mut t = None;
-        while let Some((at, n)) = d
-            .store
-            .best(prompt)
-            .filter(|x| x.1 >= ready + WORTH_READING)
-        {
+        let best = |d: &Disk| {
+            let all = d.store.best(prompt);
+            all.filter(|x| x.1 >= ready + WORTH_READING)
+        };
+        if let Some((_, n)) = best(&d) {
+            self.rescue_all(&mut d, n, b);
+        }
+        while let Some((at, n)) = best(&d) {
             match self.load(&d, (at, n), prompt, have, b) {
                 Ok(x) => {
                     t = Some(x);
@@ -896,7 +966,7 @@ impl Kv {
     /// VRAM の空きを、1 つは作る。
     fn room(&mut self, k: Kind, b: &mut dyn Backend) -> Result<()> {
         while self.pool(k).free.is_empty() {
-            if !self.stow(k, self.short, b) && !self.evict(k) {
+            if !self.stow(k, self.short, b) && !self.evict(k, b) {
                 return Err(Error::Engine(
                     pick("not enough KV blocks", "KV のブロックが足りません").into(),
                 ));
@@ -937,7 +1007,7 @@ impl Kv {
             self.release(c.track);
             return true;
         }
-        let Some(to) = self.pool(k).spare.pop() else {
+        let Some(to) = self.pool(k).take_ram() else {
             return false;
         };
         if copy(b, k, from, to).is_err() {
@@ -981,8 +1051,8 @@ impl Kv {
         }
     }
 
-    /// 過去の系列を 1 つ捨てる。長く使っていないものから、捨てれば `k` のブロックが空くものを選ぶ。
-    fn evict(&mut self, k: Kind) -> bool {
+    /// 過去の系列を 1 つ捨てる。ファイルに残していなければ、先に書く。長く使っていないものから、捨てれば `k` のブロックが空くものを選ぶ。
+    fn evict(&mut self, k: Kind, b: &mut dyn Backend) -> bool {
         let pool = match k {
             Kind::Global => &self.global,
             Kind::Local => &self.local,
@@ -993,7 +1063,7 @@ impl Kv {
         };
         let oldest = |all: &mut dyn Iterator<Item = &Cached>| all.map(|c| c.used).min();
         let Some(used) = oldest(&mut self.cached.iter().filter(|c| frees(c) > 0)) else {
-            return self.evict_oldest();
+            return self.evict_oldest(b);
         };
         // 時刻が同じものは、1 つの会話の途中を残したもの
         let mut same: Vec<usize> = (0..self.cached.len())
@@ -1006,22 +1076,24 @@ impl Kv {
         };
         let all: Vec<_> = same.iter().map(of).collect();
         let i = same[least(&all).expect("one of them frees a block")];
+        self.rescue(i, b);
         let c = self.cached.swap_remove(i);
         self.release(c.track);
         true
     }
 
     /// 最も長く使っていない、過去の系列を捨てる。
-    fn evict_oldest(&mut self) -> bool {
+    fn evict_oldest(&mut self, b: &mut dyn Backend) -> bool {
         let oldest = (0..self.cached.len()).min_by_key(|&i| self.cached[i].used);
         let Some(i) = oldest else { return false };
+        self.rescue(i, b);
         let c = self.cached.swap_remove(i);
         self.release(c.track);
         true
     }
 
     /// 状態を残す RAM の領域を得る。空きがなければ、過去の系列を捨てる。
-    fn slot(&mut self) -> Option<u32> {
+    fn slot(&mut self, b: &mut dyn Backend) -> Option<u32> {
         if self.limits.saved_states == 0 {
             return None;
         }
@@ -1029,7 +1101,7 @@ impl Kv {
             if let Some(s) = self.saved.alloc() {
                 return Some(self.limits.states + s);
             }
-            if !self.evict_oldest() {
+            if !self.evict_oldest(b) {
                 return None;
             }
         }
@@ -1075,13 +1147,13 @@ impl Kv {
     }
 
     /// 続く `n` トークンを記録するときに、残しておく状態。記録した後に [`Kv::advance`] を呼ぶ。
-    pub fn save(&mut self, t: &mut Track, n: usize) -> Option<Save> {
+    pub fn save(&mut self, t: &mut Track, n: usize, b: &mut dyn Backend) -> Option<Save> {
         if let Some((_, s)) = t.saving.take() {
             self.free_state(s);
         }
         let passed = t.marks.partition_point(|&m| m <= t.len() + n);
         let at = t.marks.drain(..passed).next_back()?;
-        let to = self.slot()?;
+        let to = self.slot(b)?;
         t.saving = Some((at, to));
         Some(Save {
             at: (at - t.len()) as u32,
@@ -1292,7 +1364,7 @@ impl Kv {
                 c.used = self.clock;
             } else if keep
                 && t.len() >= WORTH
-                && let Some(to) = self.slot()
+                && let Some(to) = self.slot(b)
             {
                 let copied = b.copy_states(&[[t.state, to]]);
                 self.free_state(std::mem::replace(&mut t.state, to));
@@ -1403,7 +1475,11 @@ impl Kv {
             assert!(held.all(|&b| b < pool.vram || b == NONE), "used in RAM");
             assert!(free.iter().all(|&b| pool.refs[b as usize] == 0));
             let zero = pool.refs.iter().filter(|&&r| r == 0).count();
-            assert_eq!(zero, free.len() + closed.len(), "leak");
+            let unused = pool.refs.len() - (pool.vram + pool.kept) as usize;
+            assert_eq!(zero, free.len() + closed.len() + unused, "leak");
+            let fresh = pool.vram + pool.warm;
+            let order = pool.spare.iter().skip_while(|&&b| b >= fresh);
+            assert!(order.clone().all(|&b| b < fresh), "used out of order");
         }
     }
 }
@@ -1487,7 +1563,7 @@ mod tests {
             b.wait(k).unwrap();
             kv.grow(t, t.len() + chunk.len(), b).unwrap();
             let all: Vec<u32> = (0..chunk.len() as u32).collect();
-            let save = kv.save(t, chunk.len());
+            let save = kv.save(t, chunk.len(), b);
             let c = Commit {
                 seq: t.view(),
                 tokens: &all,
@@ -1883,6 +1959,60 @@ mod tests {
     }
 
     /// 先へ進んだ後でも、途中で分かれた入力は、その手前から続けられる。
+    /// RAM に移す場所がなくても、捨てる前にファイルへ書くので、会話は失われない。
+    #[test]
+    fn without_room_in_ram_conversations_go_to_disk() {
+        for l in [tiered([1, 1]), linear(64, 2)] {
+            let f = Folder::new();
+            let l = Limits {
+                context: 16384,
+                saved_blocks: [1; 2],
+                ..l
+            };
+            let (mut kv, mut b) = (Kv::new(l), mock(l));
+            assert!(f.attach(&mut kv, &mut b, u64::MAX));
+            let (mut x, mut y) = (part(1, 5000), part(2, 4000));
+            chat(&mut kv, &mut b, &x, &[]);
+            for i in 0..3 {
+                // 短いリクエストが入る
+                chat(&mut kv, &mut b, &part(10 + i, 1100), &[]);
+                // 長い会話が 2 つ、交互に続く
+                for t in [&mut x, &mut y] {
+                    let before = t.len();
+                    t.extend(part(20 + i, 300));
+                    let n = chat(&mut kv, &mut b, t, &[]);
+                    assert!(
+                        n + 600 > before || (i == 0 && before == 4000),
+                        "{n} of {before}"
+                    );
+                }
+            }
+            kv.audit(&[]);
+        }
+    }
+
+    /// 起動した後に RAM が空けば、途中からでも、会話を残せるようになる。
+    #[test]
+    fn room_that_appears_later_is_used() {
+        let l = tiered([64, 108]);
+        let (mut kv, mut b) = (Kv::new(l), mock(l));
+        kv.save_up_to([0; 2]);
+        let long = part(1, 6000);
+        for room in [0, 30] {
+            kv.save_up_to([room; 2]);
+            chat(&mut kv, &mut b, &long, &[]);
+            chat(&mut kv, &mut b, &part(2, 900), &[]);
+            let n = chat(&mut kv, &mut b, &long, &[]);
+            assert_eq!(n, if room == 0 { 0 } else { 5999 });
+        }
+        // 使った分は、減らしても残る
+        let warm = kv.saved_room().1;
+        kv.save_up_to([0; 2]);
+        assert_eq!(kv.saved_room(), (warm, warm));
+        assert!(warm[1] > 0);
+        kv.audit(&[]);
+    }
+
     #[test]
     fn prompts_that_split_in_the_middle_resume_near_the_split() {
         let l = tiered([64, 108]);
@@ -1961,7 +2091,7 @@ mod tests {
             ram in prop::array::uniform2(prop::sample::select(vec![0u32, 1, 7, 40])),
             room in prop::sample::select(vec![None, Some(60_000u64), Some(u64::MAX)]),
             short in prop::sample::select(vec![0usize, 300]),
-            ops in prop::collection::vec((0u8..7, 0u32..3, 1usize..700, 0usize..4), 1..40),
+            ops in prop::collection::vec((0u8..8, 0u32..3, 1usize..700, 0usize..4), 1..40),
         ) {
             let f = Folder::new();
             let l = Limits { window, saved_blocks: ram, ..saved.map_or(limits(24, 0), |s| linear(24, s)) };
@@ -2014,6 +2144,15 @@ mod tests {
                     3 if !live.is_empty() => {
                         let t = live.swap_remove(at % live.len());
                         kv.close(t, n % 2 == 0, &mut b).unwrap();
+                    }
+                    // 空いている RAM が変わる。使ったことのある分は残る
+                    7 => {
+                        let warm = kv.saved_room().1;
+                        let n = [n as u32 % 41, (n / 7) as u32 % 41];
+                        kv.save_up_to(n);
+                        let most = l.saved_blocks;
+                        let want = [0, 1].map(|k| n[k].clamp(warm[k], most[k]));
+                        prop_assert_eq!(kv.saved_room(), (want, warm));
                     }
                     // 途中までだけ書くこともある
                     4 => (0..n % 40).for_each(|_| assert!(kv.keep(&mut b).is_ok())),

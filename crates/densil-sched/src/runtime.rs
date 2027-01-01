@@ -606,7 +606,11 @@ impl Prepared {
             draft: self.drafter,
             states: s.sequences,
             saved_states: p.saved_states,
-            saved_blocks: p.saved_blocks,
+            // 番号だけを用意する。メモリは、初めて使うときに確保される
+            saved_blocks: match self.options.adapt {
+                true => p.saved_most,
+                false => p.saved_blocks,
+            },
         }
     }
 
@@ -648,6 +652,10 @@ impl Prepared {
         times.expect_read(tuner.predict_read());
         let mut sched = Scheduler::new(&engine, config, times);
         sched.tuner = Some(tuner);
+        sched.save_up_to(
+            self.forecast.plan.saved_blocks,
+            self.forecast.plan.keeps_all,
+        );
         sched.small = small;
         let now = Instant::now();
         // 残せなくても、計算はできる
@@ -883,6 +891,7 @@ impl Runtime {
         self.adapt.checked = Instant::now();
         let (vram, ram) = (self.probe)()?;
         self.react(vram, ram)?;
+        self.adjust_saved(ram);
         let normal = self.adapt.pressure.level() == Level::Normal;
         self.adapt.usual &= normal && Power::now() != Power::Battery;
         if self.adapt.saved.elapsed().as_secs() >= 60 {
@@ -909,6 +918,30 @@ impl Runtime {
             // 保存できなくても、動作には影響しない
             let _ = l.save(&path);
         }
+    }
+
+    /// 起動した後に RAM が空いたら、VRAM からあふれた KV に使う量を増やす。空きがなくなれば、もう増やさない。
+    fn adjust_saved(&mut self, ram: u64) {
+        const MIB: u64 = 1 << 20;
+        let p = &self.prepared;
+        if !p.options.adapt {
+            return;
+        }
+        let (now, warm) = self.sched.saved_room();
+        let Some((to, whole)) = p
+            .plan
+            .resaved(&p.sizes, p.options.ram_limit, (now, warm), ram)
+        else {
+            return;
+        };
+        let bytes = p.sizes.saved(to);
+        self.sched.save_up_to(to, whole);
+        self.adapt.log.push(tr!(
+            "{} MiB of RAM is free; up to {} MiB is now used to keep conversations",
+            "RAM の空きが {} MiB になり、会話を残すのに使う量を {} MiB までに変更",
+            ram / MIB,
+            bytes / MIB
+        ));
     }
 
     /// 空きの量に応じて、縮退の段階を進めるか戻す。

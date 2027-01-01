@@ -10,7 +10,7 @@
 use crate::calibrate::Calibration;
 use crate::cost::Prediction;
 use crate::layout::{Ffn, KV_BLOCK, MAX_READ, RING_SLOTS, Sizes};
-use crate::machine::Budget;
+use crate::machine::{Budget, Reserve};
 use crate::timeline::{self, Step};
 use densil_core::{Error, Result, Shortage, pick, tr};
 use serde::Serialize;
@@ -99,6 +99,8 @@ pub struct Plan {
     pub saved_states: u32,
     /// VRAM からあふれた KV を移すために、RAM に置くブロックの数(グローバル、ローカル)。
     pub saved_blocks: [u32; 2],
+    /// 実行中に RAM が空いたときに、そこまで増やしてよい数。
+    pub saved_most: [u32; 2],
     pub draft: bool,
     pub vram: VramUse,
     pub ram: RamUse,
@@ -214,10 +216,38 @@ impl Plan {
             self.layers[l] = Place::Ram;
         }
         self.open_blocks.clear();
-        let more = s.growing.fixed().saturating_sub(s.growing.bytes(open));
-        self.vram.kv_and_work += more;
+        let (all, now) = (s.growing.fixed(), s.growing.bytes(open));
+        self.vram.kv_and_work = (self.vram.kv_and_work + all).saturating_sub(now);
         self.account(s);
         self.vram_peak = self.vram.total();
+    }
+
+    /// 実行中の RAM の空き `free` から、RAM に移してよい KV のブロックの数を決め直す。変えなくてよければ `None`。
+    ///
+    /// `now` はいまの数、`warm` はそのうちもうメモリを確保してある数。空いていれば、始めからそれだけ空いていたとして
+    /// 起動するときと同じように決める。足りなければ、まだ確保していない分をやめ、会話 1 つの分だけを残す。
+    /// `limit` は、全体で使ってよい RAM の上限。2 つ目に、VRAM の KV を減らしても、残せる量が変わらないかを返す。
+    pub fn resaved(
+        &self,
+        s: &Sizes,
+        limit: Option<u64>,
+        (now, warm): ([u32; 2], [u32; 2]),
+        free: u64,
+    ) -> Option<([u32; 2], bool)> {
+        const MIB: u64 = 1 << 20;
+        if free < 1024 * MIB {
+            let least = least_saved(s);
+            let n = [0, 1].map(|k| now[k].min(warm[k].max(least[k])));
+            return (n != now).then_some((n, false));
+        }
+        let rest = (free + s.saved(warm)).saturating_sub(Reserve::default().ram);
+        let own = self.ram.total() - self.ram.kv;
+        let rest = rest.min(limit.map_or(u64::MAX, |l| l.saturating_sub(own)));
+        let (n, whole) = save_blocks(s, self.open_blocks.first().copied(), rest);
+        let n = [0, 1].map(|k| n[k].max(now[k]));
+        // 空きの小さな揺れでは変えない
+        let more = n == self.saved_most || s.saved(n) >= s.saved(now) + 64 * MIB;
+        (n != now && more).then_some((n, whole))
     }
 
     /// 転送用の枠に要る大きさ。
@@ -268,6 +298,8 @@ const HEAT: f64 = 0.01;
 const SPARE_STREAMS: usize = 12;
 /// RAM に残す、線形 Attention の状態の数の上限。会話ごとに 2 つほど使う。
 const SAVED_STATES: u64 = 8;
+/// 空きが少なくても、先に取り置く状態の数。会話 1 つの終わりとその手前と、ファイルに書くための 1 つ。
+const LEAST_STATES: u64 = 3;
 /// VRAM からあふれた KV を移すために使う RAM の上限。
 const SAVED_KV: u64 = 2 << 30;
 
@@ -372,6 +404,7 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             pinned_pool: 0,
             saved_states: 0,
             saved_blocks: [0; 2],
+            saved_most: [0; 2],
             draft: r.draft,
             vram: VramUse {
                 kv_and_work,
@@ -490,12 +523,15 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         }]));
     }
     // 転送のための写しにも、半分は残す
-    let left = (b.ram - best.ram.total()) / 2;
+    let left = (b.ram - best.ram.total()).saturating_sub(s.saved([1; 2]));
     if let Some(n) = left.checked_div(s.state) {
-        let n = n.min(SAVED_STATES);
+        let n = (n / 2).max(n.min(LEAST_STATES)).min(SAVED_STATES);
         best.saved_states = n as u32;
         best.ram.states = n * s.state;
     }
+    // 会話を 1 つ残す分は、写しより先に取り置く。なければ、短いリクエストが入るたびに読み直して、何分もかかる
+    let hold = s.saved(least_saved(s)).min(b.ram - best.ram.total());
+    best.budget.ram -= hold;
     if r.streamed.is_none() {
         spare(&mut best, s, r);
     }
@@ -503,7 +539,8 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     if r.lend && r.streamed.is_none() {
         lend(&mut best, s, r, cal);
     }
-    save_blocks(&mut best, s);
+    best.budget.ram += hold;
+    save(&mut best, s);
     Ok(best)
 }
 
@@ -563,8 +600,10 @@ fn lend(p: &mut Plan, s: &Sizes, r: Request, cal: &Calibration) {
         q.vram_peak = q.vram_peak.max(left + g.bytes(last)) + p.budget.vram - room;
         q.account(s);
         if last == g.blocks && !q.lent.is_empty() && q.fits(r) {
-            let less = g.fixed().saturating_sub(g.bytes(q.open_blocks[0]));
-            q.vram.kv_and_work = q.vram.kv_and_work.saturating_sub(less);
+            // 割り当ての端数があるので、ほとんど貸さないときは、固定で確保するより多いこともある
+            let now = g.bytes(q.open_blocks[0]);
+            let less = g.fixed().saturating_sub(now);
+            q.vram.kv_and_work = (q.vram.kv_and_work + now).saturating_sub(g.fixed());
             q.rho += less as f64 / s.weights() as f64;
             q.predicted = q.predict(s, cal, r.tokens);
             *p = q;
@@ -574,33 +613,74 @@ fn lend(p: &mut Plan, s: &Sizes, r: Request, cal: &Calibration) {
     }
 }
 
-/// 残った RAM の半分までを、VRAM からあふれた KV のために使う。
-fn save_blocks(p: &mut Plan, s: &Sizes) {
-    let left = ((p.budget.ram - p.ram.total()) / 2).min(SAVED_KV);
-    let sum = |n: [u32; 2]| (0..2).map(|k| u64::from(n[k]) * s.block[k]).sum::<u64>();
-    let want = sum(s.blocks);
+/// 長い会話を 1 つ、RAM に残すのに要るブロックの数。ローカル層は、続きを計算するのに要る数の 3 回分ほど。
+fn least_saved(s: &Sizes) -> [u32; 2] {
+    let n = [s.blocks[0].div_ceil(8), s.blocks[1].div_ceil(4)];
+    let (size, most) = (s.saved(n), SAVED_KV / 4);
+    n.map(|n| match size > most {
+        true => (u128::from(n) * u128::from(most) / u128::from(size)) as u32,
+        false => n,
+    })
+}
+
+/// RAM の余り `rest` のうち、VRAM からあふれた KV に使うブロックの数。半分までを使い、少なくとも会話 1 つの分は、
+/// できるだけ取る。
+///
+/// `open` は、KV の VRAM を減らして始めるときの、始めのブロックの数。その分も置けるかどうかを、2 つ目に返す。
+fn save_blocks(s: &Sizes, open: Option<u32>, rest: u64) -> ([u32; 2], bool) {
+    let (few, want) = (least_saved(s), s.saved(s.blocks));
+    let least = s.saved(few);
+    let left = (rest / 2).max(least.min(rest)).min(SAVED_KV);
     let mut n = s.blocks;
-    if want > left {
-        for (n, _) in n.iter_mut().zip(s.block).filter(|(_, size)| *size > 0) {
-            *n = (u128::from(*n) * u128::from(left) / u128::from(want)) as u32;
+    if want > left && left >= least {
+        for k in 0..2 {
+            let more = u128::from(n[k] - few[k]) * u128::from(left - least);
+            n[k] = few[k] + (more / u128::from(want - least)) as u32;
         }
-        // 続きを計算するのに要る分を何度か置けなければ、役に立たない
-        if s.block[1] > 0 && n[1] < s.blocks[1] / 4 {
+    } else if want > left {
+        // ローカル層は、続きを計算するのに要る数がそろわなければ役に立たない。ファイルに書くための 1 つだけを置く
+        let share = (u128::from(few[0]) * u128::from(left) / u128::from(least)) as u32;
+        let one = if s.block[1] > 0 { 1 } else { share.max(1) };
+        n = [one, 1];
+        if s.saved(n) > rest {
             n = [0; 2];
         }
     }
     // VRAM の KV を減らしている間は、その分も RAM に置く
-    if let Some(&open) = p.open_blocks.first()
+    let mut whole = false;
+    if let Some(open) = open
         && n[0] > 0
     {
-        let rest = (p.budget.ram - p.ram.total()).saturating_sub(sum(n)) / 2;
+        let rest = rest.saturating_sub(s.saved(n)) / 2;
         let want = s.growing.blocks - open;
         let more = rest.checked_div(s.block[0]).unwrap_or(0);
         n[0] += want.min(u32::try_from(more).unwrap_or(u32::MAX));
-        p.keeps_all = u64::from(want) <= more;
+        whole = u64::from(want) <= more;
     }
-    p.saved_blocks = n;
-    p.ram.kv = sum(n);
+    (n, whole)
+}
+
+/// 会話を残す場所を決める。足りなければ知らせる。
+fn save(p: &mut Plan, s: &Sizes) {
+    let rest = p.budget.ram - p.ram.total();
+    let open = p.open_blocks.first().copied();
+    (p.saved_blocks, p.keeps_all) = save_blocks(s, open, rest);
+    p.saved_most = save_blocks(s, open, u64::MAX).0;
+    p.ram.kv = s.saved(p.saved_blocks);
+    let least = s.saved(least_saved(s));
+    if rest < least || (s.state > 0 && p.saved_states < 2) {
+        let more = least.saturating_sub(rest).max(1 << 20);
+        p.notes.push(tr!(
+            "There is not enough free RAM to hold a conversation while another request runs. Long conversations may be read again, which can take minutes. Close other programs to free about {} MiB more",
+            "空き RAM が足りず、別のリクエストの間、会話の計算を RAM に残せません。長い会話を読み直して、数分かかることがあります。ほかのプログラムを閉じて、あと {} MiB ほど空けてください",
+            (more + least_states(p, s)).div_ceil(1 << 20)
+        ));
+    }
+}
+
+/// 取り置けなかった状態の分。
+fn least_states(p: &Plan, s: &Sizes) -> u64 {
+    LEAST_STATES.saturating_sub(p.saved_states.into()) * s.state
 }
 
 /// 担当を少しずつ変えて、速い配置を探す(焼きなまし)。
@@ -894,6 +974,96 @@ mod tests {
         let p = plan(&growing(base, 16_384), b, r, &cal).unwrap();
         assert!(p.lent.is_empty() && p.open_blocks.is_empty());
         assert_eq!(p.vram_peak, p.vram.total());
+    }
+
+    /// 空き RAM が少なくても、写しを減らして、会話 1 つを残す場所を取る。取れなければ知らせる。
+    #[test]
+    fn a_conversation_keeps_its_place_when_ram_is_short() {
+        const M: u64 = 1 << 20;
+        let s = Sizes {
+            block: [1_750_000, 15_500_000],
+            blocks: [512, 108],
+            ..growing(muse(), 131_072)
+        };
+        let r = Request {
+            lend: true,
+            tokens: 8.0,
+            ..Request::default()
+        };
+        let least = least_saved(&s);
+        assert!(
+            s.saved(least) <= SAVED_KV / 4 && least[1] >= 27,
+            "{least:?}"
+        );
+        let mut seen = [0; 3];
+        for ram in (6_000..24_000).step_by(100) {
+            let Ok(p) = plan(&s, budget(7_200 * M, ram * M), r, &Calibration::example()) else {
+                continue;
+            };
+            assert!(p.ram.total() <= p.budget.ram && p.ram.kv == s.saved(p.saved_blocks));
+            let enough = (0..2).all(|k| p.saved_blocks[k] >= least[k]);
+            assert_eq!(enough, p.notes.is_empty(), "{ram}: {:?}", p.saved_blocks);
+            // 足りないのは、重みだけでいっぱいのときに限る
+            let weights = p.ram.total() - p.ram.kv - p.ram.spare;
+            assert!(enough || p.budget.ram - weights < s.saved(least), "{ram}");
+            let left = p.budget.ram - p.ram.total();
+            assert!(p.saved_blocks[1] > 0 || left < s.saved([1, 1]));
+            seen[if enough {
+                2
+            } else {
+                p.saved_blocks[1].min(1) as usize
+            }] += 1;
+        }
+        assert!(seen[1] > 0 && seen[2] > 50, "{seen:?}");
+    }
+
+    /// 起動した後に RAM が空けば、始めから空いていたときと同じだけ残せるようになる。
+    #[test]
+    fn room_for_conversations_follows_the_free_ram() {
+        const M: u64 = 1 << 20;
+        let s = Sizes {
+            block: [1_750_000, 15_500_000],
+            blocks: [512, 108],
+            ..growing(muse(), 131_072)
+        };
+        let r = Request {
+            lend: true,
+            tokens: 8.0,
+            ..Request::default()
+        };
+        let at = |ram| plan(&s, budget(7_200 * M, ram), r, &Calibration::example()).unwrap();
+        let rich = at(40_000 * M);
+        assert_eq!(rich.saved_blocks, rich.saved_most);
+        // 会話を残す場所を、ほとんど取れない
+        let base = rich.ram.total() - rich.ram.kv - rich.ram.spare;
+        let poor = at(base + 20 * M);
+        assert!(poor.saved_blocks[0] < 10 && poor.saved_blocks[1] == 1);
+        let reserve = Reserve::default().ram;
+        let again = |now, warm, free| poor.resaved(&s, None, (now, warm), free);
+        let start = (poor.saved_blocks, poor.saved_blocks);
+        assert_eq!(again(start.0, start.1, reserve + 10 * M), None);
+        // 空いた分の半分までを使う。まだ確保していない分を、空きと数え違えない
+        let (n, whole) = again(start.0, start.1, reserve + 1600 * M).unwrap();
+        let used = s.saved(n);
+        assert!(!whole && (780 * M..1300 * M).contains(&used), "{n:?}");
+        assert_eq!(again(n, start.1, reserve + 1600 * M), None);
+        // すべて使った後の空きから決めても、変わらない
+        let left = reserve + 1600 * M - (used - s.saved(start.1));
+        assert_eq!(again(n, n, left), None);
+        // 十分に空いた
+        assert_eq!(
+            again(n, n, reserve + 20_000 * M),
+            Some((poor.saved_most, true))
+        );
+        assert_eq!(again(poor.saved_most, n, reserve + 20_000 * M), None);
+        // 足りなくなれば、まだ使っていない分をやめる。会話 1 つの分と、使った分は残す
+        let (least, most) = (least_saved(&s), poor.saved_most);
+        assert_eq!(again(most, start.1, 900 * M), Some((least, false)));
+        assert_eq!(again(most, most, 900 * M), None);
+        // 利用者が決めた上限は超えない
+        let limit = poor.ram.total() + 700 * M;
+        let capped = poor.resaved(&s, Some(limit), start, reserve + 20_000 * M);
+        assert!(s.saved(capped.unwrap().0) <= 700 * M + poor.ram.kv);
     }
 
     proptest! {
