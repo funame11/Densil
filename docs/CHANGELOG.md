@@ -2,9 +2,9 @@
 
 # Changelog
 
-## Unreleased
+## 0.2.5 (2027-01-02)
 
-Long inputs are read faster, and replies are generated faster. The replies do not change.
+Long inputs are read faster, and replies are generated faster. The replies do not change. Models set up with 0.2.0 or later keep working as they are.
 
 - **Long inputs are read 10–15% faster.** A 4,096-token input is read at 445 tokens per second instead of 405 with Qwen3.8 27B, and at 562 instead of 487 with Muse Glimmer 1.5 30B ([measurements](BASELINE.md#speed-of-reading-input-2)).
 - **Generation is faster too:** about 8% with Qwen3.8, and about 3% with Muse Glimmer and Gemma 4 12B. As a background process, the gain with Qwen3.8 is smaller, about 4%.

@@ -267,7 +267,7 @@ On 2026-12-24, only the conditions with speculation and 1 or 4 requests were mea
 
 **These figures depend on the day they are measured.** The Muse Glimmer template writes today's date (UTC) at the start of the conversation. A different date changes the reply, and with it how often speculation succeeds. On 2027-01-02, versions of Densil were compared with 1 request and speculation on (96 tokens per prompt):
 
-| Date in the input | Version of 2026-12-24 | 0.2.4 | Next version | Tokens per step |
+| Date in the input | Version of 2026-12-24 | 0.2.4 | 0.2.5 | Tokens per step |
 |---|---|---|---|---|
 | 2026-12-23 (as in the table above; all 4 replies were identical to those from that day) | 17.13 (2 runs) | — | **17.73** (2 runs) | 3.5–3.6 |
 | 2027-01-02 | 14.82 (5 runs) | 15.24 (9 runs) | **15.57** (9 runs) | 3.1–3.2 |
