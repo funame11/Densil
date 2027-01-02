@@ -2,6 +2,15 @@
 
 # Changelog
 
+## Unreleased
+
+Long inputs are read faster, and replies are generated faster. The replies do not change.
+
+- **Long inputs are read 10–15% faster.** A 4,096-token input is read at 445 tokens per second instead of 405 with Qwen3.8 27B, and at 562 instead of 487 with Muse Glimmer 1.5 30B ([measurements](BASELINE.md#speed-of-reading-input-2)).
+- **Generation is faster too:** about 8% with Qwen3.8, and about 3% with Muse Glimmer and Gemma 4 12B. As a background process, the gain with Qwen3.8 is smaller, about 4%.
+- **Fixed: Densil could switch between using and not using the integrated GPU from one start to the next.** Generation was about 30% slower whenever it was not used.
+- Densil measures the speed of the PC again the first time it starts after the update.
+
 ## 0.2.4 (2027-01-02)
 
 Long conversations are kept even when little RAM is free. Models set up with 0.2.0 or later keep working as they are. Conversations saved to disk by 0.2.3 are read again once.

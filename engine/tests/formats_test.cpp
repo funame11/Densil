@@ -126,7 +126,7 @@ TEST(Formats, RamSideMatchesTheReference) {
     Mat open = Mat::at(w.data(), rows, cols, ram_form(enc));
     open.factor = m.factor;
     to_ram_layout(m.raw(), 0, 2, open), to_ram_layout(m.raw(), 2, rows, open);
-    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 11, 64}) {
+    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 64}) {
       ref::Vec h(size_t(cols) * T), sum(size_t(groups) * T + 8);
       HostMem qs(h.size()), scales(sum.size() * 4), outs((size_t(rows) * T + 1) * 4);
       auto* const q = reinterpret_cast<int8_t*>(qs.data());
@@ -225,6 +225,45 @@ TEST(Formats, GpuMatchesTheReference) {
     }
     g.free(mem), g.free(open_mem);
   }
+}
+
+// 行の少ない F16 と BF16 の行列は、専用のカーネルで計算する。群の数は、ワープの数(16)より多い場合と、上限(64)を超える場合も試す。列は 512 の倍数なので、群は偶数になる。
+TEST(Formats, SmallHalfMatricesMatchTheReference) {
+  std::mt19937 rng(11);
+  std::normal_distribution<float> n(0, 1);
+  Gpu g;
+  Pool pool({0, 0});
+  for (const Enc enc : {Enc::F16, Enc::Bf16})
+    for (const auto [rows, groups] : {std::pair{96, 20}, {33, 64}, {256, 18}, {32, 66}}) {
+      const int cols = groups * GROUP, wide = (rows + 31) / 32 * 32;
+      const auto m = Blocks::random(enc, rows, cols, rng);
+      uint8_t* const mem = g.alloc(Mat::bytes(wide, cols, enc));
+      Mat d = Mat::at(mem, wide, cols, enc);
+      g.upload_matrix(Mat::at(m.raw().codes, rows, cols, enc), d, 0, pool);
+      d.rows = rows, d.factor = m.factor;
+      for (const int T : {1, 2, 11, 64, 131}) {
+        const int count = (T + 1) / 2, first = T - count, stride = count + 1;  // トークンの一部だけを、別の幅の出力に書く
+        const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * stride), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8);
+        const auto q = g.share<int8_t>(size_t(cols) * T);
+        const auto sub = g.share<int>(size_t(groups) * T * 8);
+        std::vector<ref::Vec> want;
+        for (int t = 0; t < T; ++t) {
+          ref::Vec x(cols);
+          for (int i = 0; i < cols; ++i) h.host[size_t(i) * T + t] = x[i] = n(rng) * std::pow(10.f, float(t % 7 - 3));
+          if (t >= first) want.push_back(m.mul(x));
+        }
+        const Act a{q.dev, sum.dev, scale.dev, sub.dev};
+        g.vec({.h = h.dev, .n = cols, .T = T}, a);
+        std::fill_n(out.host, size_t(rows) * stride, -7.f);
+        g.matmul(d, a, {first, count, T, stride}, out.dev);
+        g.sync();
+        int wrong = 0;
+        for (int r = 0; r < rows; ++r)
+          for (int t = 0; t < stride; ++t) wrong += out.host[size_t(r) * stride + t] != (t < count ? want[t][r] : -7.f);
+        EXPECT_EQ(wrong, 0) << "形式 " << uint32_t(enc) << " " << rows << " 行 " << groups << " 群 T=" << T;
+      }
+      g.free(mem);
+    }
 }
 
 // NVIDIA GPU の速さを形式ごとに測る。通常のテストでは動かさない。

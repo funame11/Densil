@@ -135,6 +135,7 @@ CUDA reports 7,106 MiB free. Up to 7,424 MiB can be allocated without slowing do
 - When hot, the integrated GPU helps by about 1.1 times, less than the 1.3 times expected from the isolated measurement.
 - T = 16 accepts 20% more tokens but takes 47% longer. For one request, T = 8 is faster.
 - **Correctness:** at 637 positions in 4 sequences of llama.cpp's greedy output, 98.3% of the next-token predictions matched. With one INT8 coefficient per token this fell to 94.8%, so there is one per 256 elements.
+- The CPU computes 32 rows at a time over a limited range of groups, so that the activations stay in the L1 cache. For formats with a scale for every 16 or 32 elements, elements that share a scale are gathered into one lane, and the scale is applied once at the end of the group (with AVX-VNNI). The activations are put into that order once per matrix.
 - GPU weights interleave 32 rows. With the row-by-row layout used on the CPU, the matrix products run at about half the speed (about 100 GB/s).
 
 ### 3.6 Measurements of the engine
@@ -243,7 +244,9 @@ If the RTX 4060 drops into a power-saving state while it waits for the RAM side,
 
 CPU work is cut into small pieces that free threads pick up in order. **The engine moves on once every piece is done, without waiting for threads that join late.** When it waited for every thread, one slow start by the OS stretched a layer by 50–500 ms. Threads are not pinned to a single logical processor: on P-cores they may use both threads of the same physical core, and on E-cores any E-core.
 
-The integrated GPU runs through OpenCL, which comes with its driver, so nothing extra needs installing. PCs without one use only the CPU.
+The integrated GPU runs through OpenCL, which comes with its driver, so nothing extra needs installing. PCs without one use only the CPU. At startup, Densil predicts the speed with and without it and picks the faster. Speeds learned while running are left out of this comparison. They exist only for the setup that was running, and mixing them in made the choice flip from one start to the next.
+
+The integrated GPU has one kernel for each of several token counts (1–6, 8, 10, 12, 14 and 16). Other counts use the next larger kernel, and the extra part is wasted. With powers of two only, 25–44% was wasted at the 9–12 tokens that speculation often uses.
 
 ### 6.3 The same result everywhere
 
@@ -271,6 +274,9 @@ Long inputs are also cut into pieces that share steps. The cost model chooses th
 - FFN layers that are not in VRAM all go to the GPU instead of being computed on the CPU and the integrated GPU. Sending the weights once takes the same time however many tokens there are, so more tokens mean less transfer for each. At 512 tokens, the GPU computation takes longer than the transfer, so the GPU side is shortened too:
   - With 17 or more tokens, matrix products use Tensor Cores (RTX 30 series and newer). They only do the integer part, so the result does not change. With fewer tokens, decoding the weights costs more than it saves.
   - Weights and KV entries are read once for many tokens: 64 in matrix products, up to 2 in attention.
+  - The speed of a matrix product depends on how many instructions read and write shared memory. Two words that are used one after the other sit side by side and are read as 64 bits, which halves the instructions.
+  - The CPU worker threads sleep while input is read. On a laptop, the GPU can use the power that the CPU does not, and runs at a higher clock.
+  - The linear attention update uses at most 64 registers per thread, so that each streaming multiprocessor runs two heads at once.
   - The FFN is split into sizes that fill the number of blocks the GPU runs at once.
   - The first FFN weights are sent before the input is prepared, so the GPU does not wait for them.
 - Attention runs on 64 tokens or fewer at a time and writes to the KV cache and the linear attention states as it goes. Only input that is already fixed is read, so nothing needs to be rolled back. Stopping midway leaves the KV cache valid up to where that read began, and later reading continues from there. Linear attention states are lost, so those models start over.
@@ -328,6 +334,7 @@ In Qwen3.8 27B, 48 of the 64 layers use linear attention (Gated DeltaNet) and 16
 - **The state cannot return to an earlier length.** A KV cache goes back to a shorter length by dropping its end, but a linear attention state mixes together every token so far. A step does not change the state; it advances only after the accepted tokens are known. Nothing needs rolling back when speculation misses.
 - **A prefix can be reused only from a saved length.** Up to 8 copies of about 157 MB each are kept in RAM: 8 tokens before the end of an input, where it diverges from other inputs, and at the full length when a request ends.
 - **Each sequence needs a lot of VRAM.** On 8 GB, more simultaneous requests leave too little room for the drafter or for streaming. The server's default is the highest number that loses nothing compared with one request.
+- **Matrices with few rows are split by group.** The matrices for α, β and the like in linear attention have 256 rows or fewer. With one thread computing a whole row, most of the GPU sits idle. Different threads compute the sums of different groups at the same time, and the sums are added in a fixed order, so the result does not change.
 - **The built-in model uses GSQ-RCO, whose attention is small too.** The widely used Q4_K_M keeps attention and the output head in 8-bit, so the part on the GPU alone is 8.6 GB. Densil reduces attention only when asked, with `densil convert --quant-attention`. [QUALITY.md](QUALITY.md) compares the options.
 
 ### 6.11 Gemma 4

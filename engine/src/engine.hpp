@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "cpu.hpp"
 #include "gpu.hpp"
 #include "host.hpp"
 #include "igpu.hpp"
@@ -221,6 +222,7 @@ class Engine {
   int LC_, LV_;  // 線形 Attention の、畳み込みのチャンネルと、V の幅
   int read_ = 0;  // まとめて読めるトークン数。0 なら使えない
   bool vnni_;
+  Lanes lanes_;  // RAM 側の層の、計算中の行列に渡す活性値
   Pool pool_;
   Gpu gpu_;
   std::vector<Layer> layers_;

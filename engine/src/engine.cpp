@@ -1076,7 +1076,8 @@ void Engine::loop() {
     g.unlock();
     std::optional<Error> error;
     try {
-      pool_.awake(true);
+      // まとめて読む間、CPU は重みを送る準備をするだけ。眠らせておくと、ノート PC ではその分の電力を GPU が使え、クロックが上がる
+      pool_.awake(j.spans.empty());
       j.spans.empty() ? step(j) : read(j);
     } catch (const Error& e) {
       error = e;
@@ -1303,9 +1304,13 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
     igpu_->submit({ids_.q1, l.ffn.in.uses(uses_sum) ? ids_.sum1 : -1, l.ffn.in.uses(uses_sub) ? ids_.sub1 : -1, ids_.scale1, D_ / GROUP, T},
                   {{l.ram_id, offset(gate), FF_, mine, ids_.g, gate.enc, gate.factor}, {l.ram_id, offset(up), FF_, mine, ids_.u, up.enc, up.factor}});
   step_igpu_bytes_ += Mat::bytes(FF_ - mine, D_, gate.enc) + Mat::bytes(FF_ - mine, D_, up.enc);
+  const auto turn = [&](const Mat& m, const Act& x, int rows) {
+    if (rows && lanes_.reset(m.enc, m.groups(), T, vnni_)) pool_.each(m.groups(), 4, [&](int a, int b) { lanes_.fill(x, a, b); });
+  };
+  turn(gate, x1, mine);
   pool_.each(mine, 32, [&](int a, int b) {
-    cpu_matmul(gate, a, b, T, x1, g, vnni_);
-    cpu_matmul(up, a, b, T, x1, u, vnni_);
+    cpu_matmul(gate, a, b, T, x1, g, vnni_, &lanes_);
+    cpu_matmul(up, a, b, T, x1, u, vnni_, &lanes_);
     act(a, b);
   });
   join(0, FF_, mine, time.begin);
@@ -1320,7 +1325,8 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   mine = split(D_, 1);
   if (mine < D_) igpu_->submit({ids_.q2, uses_sum(down.enc) ? ids_.sum2 : -1, uses_sub(down.enc) ? ids_.sub2 : -1, ids_.scale2, FF_ / GROUP, T}, {{l.ram_id, offset(down), D_, mine, ids_.y, down.enc, down.factor}});
   step_igpu_bytes_ += Mat::bytes(D_ - mine, FF_, down.enc);
-  pool_.each(mine, 16, [&](int a, int b) { cpu_matmul(down, a, b, T, x2, y_.host, vnni_); });
+  turn(down, x2, mine);
+  pool_.each(mine, 32, [&](int a, int b) { cpu_matmul(down, a, b, T, x2, y_.host, vnni_, &lanes_); });
   time.end = join(1, D_, mine, third);
   step_ram_ns_ += time.end - time.begin;
   times_.push_back(time);

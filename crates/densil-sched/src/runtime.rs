@@ -111,7 +111,7 @@ pub struct Forecast {
     pub sizes: Sizes,
     pub calibration: Calibration,
     /// 前に動かしたときの補正を除いた係数。
-    base: Calibration,
+    pub(crate) base: Calibration,
     /// 係数の求め方。
     pub basis: Basis,
     /// `plan.predicted` が、1 ステップに計算すると見込むトークン数。
@@ -126,7 +126,7 @@ pub struct Forecast {
     small: Option<(Shape, u64)>,
     /// 候補を 1 回求める時間の見込み。
     draft_s: f64,
-    options: Options,
+    pub(crate) options: Options,
 }
 
 /// 起動の前に分かること。ここまでは GPU で何も確保しない。
@@ -150,6 +150,8 @@ pub(crate) struct View<'a> {
     pub basis: Basis,
     /// 配置を最適にするトークン数。`None` なら自動。
     pub aim: Option<f64>,
+    /// 実行中に学んだ速さを読む場所。`None` なら使わない。
+    pub learned: Option<&'a Path>,
 }
 
 /// 候補の作り方と、それに要るもの。
@@ -181,11 +183,13 @@ impl Forecast {
         o: &Options,
     ) -> Result<Self> {
         let (speeds, basis) = speeds(&machine, o.threads);
+        let learned = folder();
         let v = View {
             machine: &machine,
             speeds: &speeds,
             basis,
             aim: None,
+            learned: learned.as_deref(),
         };
         Self::choose(&v, index, small, o)
     }
@@ -284,7 +288,7 @@ impl Forecast {
     ) -> Result<Option<Self>> {
         // CPU だけのほうが速い PC もある
         let slower = v.speeds.points.iter().any(|p| p.cpu_only < 1.0);
-        let one = |igpu| {
+        let one = |v: &View, igpu| {
             let Some(f) = Self::on(v, index, source, o, igpu)? else {
                 return Ok(None);
             };
@@ -297,14 +301,29 @@ impl Forecast {
             let better = |g: &Self| g.pace.speed > 1.03 * f.pace.speed;
             Ok::<_, Error>(Some(again.ok().flatten().filter(better).unwrap_or(f)))
         };
-        let mut f = one(!o.no_igpu)?;
-        if slower && !o.no_igpu {
-            f = f
-                .into_iter()
-                .chain(one(false)?)
-                .reduce(|a, b| if b.pace.speed > a.pace.speed { b } else { a });
+        let f = one(v, !o.no_igpu)?;
+        if o.no_igpu || !slower {
+            return Ok(f);
         }
-        Ok(f)
+        // 実行中に学んだ値は、動かしていた構成にしかない。熱で遅くなった値と、学ぶ前の値を比べると、起動のたびに
+        // 入れ替わる。どちらも学ぶ前の値で比べる
+        let fresh = View {
+            learned: None,
+            ..*v
+        };
+        let speed = |f: &Option<Self>| f.as_ref().map_or(0.0, |f| f.pace.speed);
+        let with = match &f {
+            Some(f) if f.basis == Basis::Learned => speed(&one(&fresh, true)?),
+            _ => speed(&f),
+        };
+        let without = one(&fresh, false)?;
+        if speed(&without) <= with {
+            return Ok(f);
+        }
+        match v.learned {
+            Some(_) => one(v, false),
+            None => Ok(without),
+        }
     }
 
     fn on(
@@ -353,8 +372,8 @@ impl Forecast {
                 ..speeds.calibration(index, ram, igpu)
             }
         });
-        let learned = Learned::path(&name).filter(|_| o.adapt);
-        let learned = learned.and_then(|p| Learned::load(&p, &base));
+        let learned = v.learned.filter(|_| o.adapt);
+        let learned = learned.and_then(|d| Learned::load(&Learned::path_in(d, &name), &base));
         let basis = learned.as_ref().map_or(basis, |_| Basis::Learned);
         let calibration = learned.unwrap_or_else(|| base.clone());
         let draft_s = match source {
@@ -745,7 +764,7 @@ fn same_vocab(main: &Dnst, small: &Dnst) -> Result<()> {
 }
 
 /// 計算の量が同じモデルに、同じ名前を付ける。
-fn name(c: &ModelConfig, s: &Sizes) -> String {
+pub(crate) fn name(c: &ModelConfig, s: &Sizes) -> String {
     // 同じ構造でも、量子化が違えば速さが違う
     let size = s.weights() >> 20;
     format!("{}-{}x{}-{size}", c.arch, c.n_layer(), c.d_model)

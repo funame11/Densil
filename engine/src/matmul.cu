@@ -250,10 +250,72 @@ __global__ void k_matmul_half(const uint8_t* codes, const uint8_t*, const uint8_
     for (int j = 0; j < valid; ++j) out[size_t(row) * To + from + j] = acc[j] * factor;
 }
 
-// 行の少ない行列(線形 Attention の α と β など)は、トークンを細かく分けないと、GPU の大半が空く
+// 行の少ない行列(線形 Attention の α と β など)。上のように 1 スレッドが 1 行を端まで計算すると、GPU の大半が空き、読み込みを待つだけになる。
+// 群ごとの和は互いに独立なので、群をワープに分けて同時に計算し、最後に群の順に足す。1 ブロックは 32 行 × FEW トークン
+constexpr int FEW = 2, FEW_WARPS = 16, FEW_GROUPS = 64, FEW_ROWS = 256;
+template <Enc E>
+__global__ void k_matmul_few(const uint8_t* codes, TOKENS, const int8_t* x, const float* xs, float factor, float* out, int To) {
+  __shared__ int sx[FEW_WARPS][FEW][64];
+  __shared__ float part[FEW_GROUPS][FEW][32];
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, row = blockIdx.x / passes * 32 + lane;
+  const int from = int(blockIdx.x) % passes * FEW, valid = min(FEW, count - from);
+  t0 += from;
+  for (int g = warp; g < G; g += FEW_WARPS) {
+    __syncwarp();
+#pragma unroll
+    for (int i = lane; i < FEW * 64; i += 32) {
+      const int j = i / 64;
+      sx[warp][j][i % 64] = j < valid ? reinterpret_cast<const int*>(x)[(size_t(g) * T + t0 + j) * 64 + i % 64] : 0;
+    }
+    __syncwarp();
+    if (row >= rows) continue;
+    const uint4* w = reinterpret_cast<const uint4*>(codes) + (size_t(row / 32) * G + g) * 1024 + lane;
+    float s[FEW][8];
+#pragma unroll
+    for (int i = 0; i < FEW * 8; ++i) s[i / 8][i % 8] = 0;
+#pragma unroll 1
+    for (int u = 0; u < 32; u += 8) {
+      uint4 v[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = w[(u + i) * 32];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const unsigned c[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+        for (int j = 0; j < FEW; ++j)
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const float4 y = floats(sx[warp][j][(u + i) * 2 + k]);
+            const float z[4] = {y.x, y.y, y.z, y.w};
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+              const unsigned b = c[k * 2 + n / 2] >> n % 2 * 16 & 0xFFFF;
+              s[j][k * 4 + n] = fmaf(E == Enc::Bf16 ? __uint_as_float(b << 16) : Row<Enc::Iq2Xxs>::half(b), z[n], s[j][k * 4 + n]);
+            }
+          }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < FEW; ++j) {
+      const float* l = s[j];
+      part[g][j][lane] = ((l[0] + l[4]) + (l[1] + l[5])) + ((l[2] + l[6]) + (l[3] + l[7]));
+    }
+  }
+  __syncthreads();
+  if (warp >= valid || row >= rows) return;
+  float acc = 0;
+  for (int g = 0; g < G; ++g) acc = fmaf(part[g][warp][lane], xs[size_t(g) * T + t0 + warp], acc);
+  out[size_t(row) * To + from + warp] = acc * factor;
+}
+
 template <Enc E>
 void launch_half(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* out) {
   const auto pick = [](auto n) { return k_matmul_half<n(), E>; };
+  if (m.rows <= FEW_ROWS && m.groups() <= FEW_GROUPS && t.count <= 128) {
+    const int passes = (t.count + FEW - 1) / FEW;
+    k_matmul_few<E><<<(m.rows + 31) / 32 * passes, FEW_WARPS * 32, 0, s>>>(m.codes, m.rows, m.groups(), t.stride, t.first, passes, t.count, x.q, x.scale, m.factor, out, t.out);
+    return;
+  }
   m.rows > MB ? launch<16>(s, m, x, t, out, pick) : t.count > 128 ? launch<8>(s, m, x, t, out, pick) : launch<2>(s, m, x, t, out, pick);
 }
 

@@ -398,12 +398,13 @@ __device__ void replay(Columns& s, const LinearArgs& a, int h, int t) {
 }
 // 1 ブロック = 1 ヘッド × 1 系列。系列のトークンを順に進める。
 // keep なら、最後のトークンまで進めた S を記録する。候補の枝がないときだけ使え、k_linear_commit と同じ値になる
-__global__ void k_linear(LinearArgs a, const float* decay, const float* bias, const float* norm, float eps, const Batch* batch, const float* gate, int S, const float* ctl, int C, int T, float* out, bool keep) {
-  __shared__ float sh[LW];
+// ヘッドの数は演算器群の数より多い。1 スレッドのレジスターを 64 個までにして、2 ヘッドを同時に動かす
+__global__ __launch_bounds__(LW * 32, 2) void k_linear(LinearArgs a, const float* decay, const float* bias, const float* norm, float eps, const Batch* batch, const float* gate, int S, const float* ctl, int C, int T, float* out, bool keep) {
+  __shared__ float sh[2][LW];  // 続くトークンで交互に使い、ほかのワープが読み終わるのを待たずに書く
   const int h = blockIdx.x % a.heads, seq = blockIdx.x / a.heads, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   float4* base = reinterpret_cast<float4*>(const_cast<uint8_t*>(a.slots) + batch->state[seq] * a.slot) + size_t(h) * LD * (LD / 4);
   Columns s;
-  int at = -2;  // s が表す位置。-1 は確定した列の終わり
+  int at = -2, side = 0;  // at は、s が表す位置。-1 は確定した列の終わり
   for (int t = 0; t < T; ++t) {
     const TokenRef ref = batch->token[t];
     if (ref.seq != seq) continue;
@@ -431,11 +432,12 @@ __global__ void k_linear(LinearArgs a, const float* decay, const float* bias, co
       const float v = __shfl_sync(~0u, o, c * 4);
       e += v * v;
     }
-    if (!lane) sh[warp] = e;
+    side ^= 1;
+    if (!lane) sh[side][warp] = e;
     __syncthreads();
     e = 0;
-    for (int i = 0; i < LW; ++i) e += sh[i];
-    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < LW; ++i) e += sh[side][i];
     const float r = rsqrtf(e / LD + eps);
     if (lane % 4 == 0) {
       const int c = warp * LC + lane / 4;

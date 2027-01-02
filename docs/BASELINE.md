@@ -92,6 +92,50 @@ The 8 prompts of `bench` (about 50–70 input tokens each). 48 output tokens for
 - Input that arrives while another request is generating still shares its steps, 64 tokens or fewer at a time, so it is no faster than before.
 - The comparison with llama.cpp has not been repeated since the change.
 
+### Speed of reading input (2)
+
+Measured on 2027-01-02, comparing 0.2.4 with new kernels for matrix products and linear attention, and with the CPU threads asleep while input is read. Two alternating runs each, with a single input of 4,096 tokens.
+
+| Model | 0.2.4 | After | Ratio |
+|---|---|---|---|
+| Qwen3.8 27B IQ3_S | 10.10, 10.12 s (405 tokens per second) | 9.19, 9.22 s (445 tokens per second) | 1.10× |
+| Muse Glimmer 30B | 8.40, 8.40 s (487 tokens per second) | 7.29, 7.28 s (562 tokens per second) | 1.15× |
+| Gemma 4 12B Q4_K_M (1 layer streamed) | 8.00, 8.12 s (508 tokens per second) | 7.36, 7.36 s (557 tokens per second) | 1.10× |
+
+- The 8 tokens generated afterwards were the same before and after with every model.
+- With automatic placement, Gemma 4 12B keeps no transfer buffer and reads 64 tokens at a time. That is less than half as fast, at 216–272 tokens per second. Streaming 1 layer makes reading fast, but lowers generation from 25.0 to 23.0 tokens per second on average.
+- For the matrix product alone with 512 tokens, INT4 became 1.36 times as fast, Q4_K and Q5_K about 1.2, IQ3_S 1.10 and IQ4_XS 1.02. The limit was not the Tensor Cores but the number of instructions that read and write shared memory.
+- The GPU is at its power limit while it reads. With the CPU threads asleep, it draws about 65 W instead of 60 and reads 3–4% faster.
+- Tried but not adopted: decoding the IQ weights to INT8 once, before the product. It made the IQ4_XS product alone about 15% faster, but made no difference on the real Qwen model.
+
+Generation (the `width` example: automatic width, 4 prompts, 96 tokens each), averages of alternating runs in tokens per second:
+
+| Model | 0.2.4 | After | Ratio |
+|---|---|---|---|
+| Qwen3.8 27B IQ3_S | 18.90, 19.80 | 20.56, 21.13 | 1.08× |
+| Qwen3.8 27B IQ3_S (background process) | 18.76, 18.20, 17.56, 18.10 | 18.75, 19.36, 19.31, 18.21 | 1.04× |
+| Muse Glimmer 30B | 14.17, 14.16 | 14.51, 14.57 | 1.03× |
+| Gemma 4 12B Q4_K_M (no speculation) | 24.01, 24.16 | 24.70, 24.80 | 1.03× |
+
+The CPU matrix product alone, reading from RAM with 10 threads, in GB/s (0.2.4 → after). T is the number of tokens computed together:
+
+| Format | T = 1 | T = 8 | T = 12 | T = 16 |
+|---|---|---|---|---|
+| IQ3_S | 60.9 → 60.5 | 30.4 → 42.1 | 18.5 → 29.2 | 14.8 → 23.7 |
+| IQ4_XS | 59.3 → 64.4 | 27.1 → 38.4 | 16.7 → 26.5 | 13.7 → 21.6 |
+| IQ2_S | 58.2 → 60.4 | 26.4 → 38.7 | 16.5 → 26.5 | 13.6 → 21.9 |
+| Q4_K | 50.3 → 64.8 | 29.5 → 34.8 | 17.0 → 23.2 | 14.6 → 19.6 |
+| Q5_K | 54.5 → 58.9 | 46.8 → 53.0 | 30.7 → 42.3 | 25.3 → 35.4 |
+| Q6_K | 63.1 → 59.5 | 50.1 → 54.3 | 34.4 → 44.2 | 27.8 → 38.2 |
+| INT4 | 55.7 → 63.2 | 42.7 → 45.4 | 26.1 → 29.6 | 21.4 → 25.0 |
+
+T = 1 is limited by the speed of the RAM, so for most formats the difference is within the noise. The overall gain is smaller than the CPU's, because the CPU shares the work with the integrated GPU and also waits for the NVIDIA GPU.
+
+Tried but not adopted:
+
+- Reading 768 or 1,024 tokens at a time. Muse reads about 5% faster, but this takes more VRAM, and Muse generated about 8% slower.
+- Splitting the INT4 sums into two chains. Even in isolated CPU measurements it was sometimes faster and sometimes slower, depending on how it was compiled.
+
 ### Startup time
 
 Measured on 2026-12-28: from opening the `.dnst` file until the model can compute (context 8,192). The SSD is NVMe and reads up to 5 GB/s.
@@ -220,6 +264,13 @@ On 2026-12-24, only the conditions with speculation and 1 or 4 requests were mea
 |---|---|---|---|---|---|---|
 | 1 | On | 4.73 (4.66–4.81) | **17.04** (16.21–17.86) | 3.60 | 3.6 s | 2.6 s |
 | 4 | On | 2.17 (2.07–2.27) | **9.26** (9.23–9.29) | 4.27 | 10.2 s | 10.3 s |
+
+**These figures depend on the day they are measured.** The Muse Glimmer template writes today's date (UTC) at the start of the conversation. A different date changes the reply, and with it how often speculation succeeds. On 2027-01-02, versions of Densil were compared with 1 request and speculation on (96 tokens per prompt):
+
+| Date in the input | Version of 2026-12-24 | 0.2.4 | Next version | Tokens per step |
+|---|---|---|---|---|
+| 2026-12-23 (as in the table above; all 4 replies were identical to those from that day) | 17.13 (2 runs) | — | **17.73** (2 runs) | 3.5–3.6 |
+| 2027-01-02 | 14.82 (5 runs) | 15.24 (9 runs) | **15.57** (9 runs) | 3.1–3.2 |
 
 ### Where Densil loses
 

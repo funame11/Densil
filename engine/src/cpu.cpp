@@ -43,6 +43,9 @@ struct Args {
   Enc enc;
   const uint8_t* aux = nullptr;    // 開いた並びだけ。その行の係数
   const int16_t* pairs = nullptr;  // min か low のある開いた並びだけ。sums16 の結果
+  const int8_t* table = nullptr;   // 開いた並びだけ。番号が表す値。lane_kernel では lift を足してある
+  ptrdiff_t ahead = 1024;          // 先に読んでおく重みまでの距離
+  __m256 acc;                      // 前の群までの和
 };
 
 // 活性値の、16 要素ごとの和 [群][トークン][16]。前半に偶数番目、後半に奇数番目の和を置く。
@@ -60,13 +63,11 @@ void sums16(int groups, int T, const int8_t* q, int16_t* out) {
 // 1 行と N 本(1〜8)の活性値の積。
 template <bool VNNI, int N>
 __m256 row_kernel(const uint8_t* w, const Args& args) {
-  auto [G, T, x, sum, xs, sub, scale, min, enc, aux, pairs] = args;
+  auto [G, T, x, sum, xs, sub, scale, min, enc, aux, pairs, table, ahead, acc] = args;
   const __m256i mask = _mm256_set1_epi8(15);
-  __m256 acc = _mm256_setzero_ps();
   for (int g = 0; g < G; ++g, w += 128, x += size_t(T) * GROUP, sum += T, xs += T) {
-    // 行は RAM 上で連続している。8 群先を読んでおく
-    _mm_prefetch(reinterpret_cast<const char*>(w + 1024), _MM_HINT_T0);
-    _mm_prefetch(reinterpret_cast<const char*>(w + 1088), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(w + ahead), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(w + ahead + 64), _MM_HINT_T0);
     __m256i s0 = _mm256_setzero_si256(), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
     for (int k = 0; k < 4; ++k) {
       const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k * 32));
@@ -118,15 +119,14 @@ __m256i sum_each(const __m256i* s) {
   }
 }
 
-// Q4_K の 1 行と N 本の活性値の積。32 要素ごとの内積に 6 ビットの係数を掛け、整数のまま 1 群分を足す。
-template <bool VNNI, int N>
+// Q4_K の 1 行と N 本の活性値の積。AVX-VNNI がないときに使う。32 要素ごとの内積に 6 ビットの係数を掛け、整数のまま 1 群分を足す。
+template <int N>
 __m256 q4k_kernel(const uint8_t* w, const Args& args) {
-  auto [G, T, x, sum, xs, sub, scales, mins, enc, aux, pairs] = args;
+  auto [G, T, x, sum, xs, sub, scales, mins, enc, aux, pairs, table, ahead, acc] = args;
   const __m256i mask = _mm256_set1_epi8(15);
-  __m256 acc = _mm256_setzero_ps();
   for (int g = 0; g < G; ++g, w += 144, x += size_t(T) * GROUP, sub += size_t(T) * 8, xs += T) {
-    _mm_prefetch(reinterpret_cast<const char*>(w + 1152), _MM_HINT_T0);
-    _mm_prefetch(reinterpret_cast<const char*>(w + 1216), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(w + ahead), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(w + ahead + 64), _MM_HINT_T0);
     uint32_t h[4];
     std::memcpy(h, w, 16);
     const uint32_t ls[2] = {h[1] & 0x3F3F3F3F, (h[3] & 0x0F0F0F0F) | (h[1] >> 2 & 0x30303030)};
@@ -142,8 +142,7 @@ __m256 q4k_kernel(const uint8_t* w, const Args& args) {
       const auto one = [&](__m256i& s, int j) {
         const auto* p = reinterpret_cast<const __m256i*>(x + j * GROUP + k * 64);
         const __m256i c = _mm256_maddubs_epi16(lo, _mm256_loadu_si256(p)), d = _mm256_maddubs_epi16(hi, _mm256_loadu_si256(p + 1));
-        if constexpr (VNNI) s = _mm256_dpwssd_avx_epi32(_mm256_dpwssd_avx_epi32(s, a, c), b, d);
-        else s = _mm256_add_epi32(s, _mm256_add_epi32(_mm256_madd_epi16(a, c), _mm256_madd_epi16(b, d)));
+        s = _mm256_add_epi32(s, _mm256_add_epi32(_mm256_madd_epi16(a, c), _mm256_madd_epi16(b, d)));
       };
       one(s[0], 0);
       if constexpr (N > 1) one(s[1], 1);
@@ -166,24 +165,21 @@ __m256 q4k_kernel(const uint8_t* w, const Args& args) {
 }
 
 // 開いた並びの 1 行と N 本の活性値の積。重みの符号を活性値の側へ移し、符号なし × 符号付きの積にする。
+// AVX-VNNI があれば、係数が群に 1 つの形式は lane_kernel が計算する。
 template <bool VNNI, int N, Form F>
 __m256 open_kernel(const uint8_t* w, const Args& args) {
   constexpr bool NIBBLES = nibbles(F), FLOATS = many_floats(F), MIN = has_min(F), LOW = has_low(F), TREE = F == Form::F4Half;
-  const auto [G, T, x0, sum, xs0, sub, scales, mins, enc, aux, pairs] = args;
+  const auto [G, T, x0, sum, xs0, sub, scales, mins, enc, aux, pairs, values, ahead, before] = args;
   constexpr size_t HEAD = FLOATS ? 0 : MIN ? 32 : 16, STEP = HEAD + (NIBBLES ? 128 : 256), COEFS = LOW ? 16 : FLOATS ? 8 : MIN ? 2 : 1;
   const float* d = reinterpret_cast<const float*>(aux);
   const __m256i mask = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
   __m256i table = mask, sizes = mask;
-  if constexpr (NIBBLES) {
-    alignas(16) int8_t v[16];
-    for (int i = 0; i < 16; ++i) v[i] = int8_t(level(enc, i));
-    table = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(v))), sizes = _mm256_abs_epi8(table);
-  }
+  if constexpr (NIBBLES) table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(values))), sizes = _mm256_abs_epi8(table);
   const int8_t* x = x0;
   const float* xs = xs0;
-  __m256 acc = _mm256_setzero_ps();
+  __m256 acc = before;
   for (int g = 0; g < G; ++g, w += STEP, d += COEFS, x += size_t(T) * GROUP, xs += T) {
-    for (size_t p = 0; p < STEP; p += 64) _mm_prefetch(reinterpret_cast<const char*>(w + 1024 + p), _MM_HINT_T0);
+    for (size_t p = 0; p < STEP; p += 64) _mm_prefetch(reinterpret_cast<const char*>(w + ahead + p), _MM_HINT_T0);
     if constexpr (FLOATS) _mm_prefetch(reinterpret_cast<const char*>(d + 8 * COEFS), _MM_HINT_T0);
     alignas(32) int16_t scale[16];
     if constexpr (!FLOATS) _mm256_store_si256(reinterpret_cast<__m256i*>(scale), _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w))));
@@ -275,13 +271,183 @@ __m256 open_kernel(const uint8_t* w, const Args& args) {
   return acc;
 }
 
+// ---- 係数を群の最後に 1 度だけ掛けるカーネル。AVX-VNNI が要る ----
+//
+// 32 バイトを、4 要素ずつの 8 つのレーンとして扱う。重みと活性値を同じように並べ替え、1 つのレーンに、係数が同じ要素だけを
+// 集める。積和の間は係数を掛けなくてよいので、32 要素ごとに掛けるより、命令が 4 割ほど少ない。
+// 前半(half = 0)のレーン (h, m) には 16 要素の組 4m + h、後半には 4m + 2 + h の要素が入る。
+//
+// 積和の片方は符号なしなので、重みには lift を足しておく。足した分は、レーンごとの活性値の和から引く。
+constexpr bool by_lanes(Enc e) { return e == Enc::Q4K || (opened(e) && !many_floats(form(e))); }
+constexpr int lift(Enc e) {
+  const Form f = form(e);
+  if (f == Form::W8) return 32;  // Q6_K
+  int low = 0;
+  if (f == Form::W4)
+    for (int i = 0; i < 16; ++i) low = std::min(low, level(e, i));
+  return -low;
+}
+// 32 要素ごとに係数が 1 つの形式
+constexpr bool paired(Enc e) {
+  const Enc o = original(e);
+  return o == Enc::Q4K || o == Enc::Q5K || o == Enc::Iq1S || o == Enc::Iq2Xxs || o == Enc::Iq3Xxs || o == Enc::Iq3S || o == Enc::Iq4Xs;
+}
+void turn(__m256i* v) {  // 128 ビットごとに、4 × 4 の 4 バイトを転置する
+  const __m256i a = _mm256_unpacklo_epi32(v[0], v[1]), b = _mm256_unpackhi_epi32(v[0], v[1]);
+  const __m256i c = _mm256_unpacklo_epi32(v[2], v[3]), d = _mm256_unpackhi_epi32(v[2], v[3]);
+  v[0] = _mm256_unpacklo_epi64(a, c), v[1] = _mm256_unpackhi_epi64(a, c), v[2] = _mm256_unpacklo_epi64(b, d), v[3] = _mm256_unpackhi_epi64(b, d);
+}
+// 活性値を並べ替える。q は [群][トークン][256]、low は -by * (レーンごとの和) で [群][トークン][16]
+void to_lanes(int n, int by, const int8_t* x, int8_t* q, int* low) {
+  const __m256i ones = _mm256_set1_epi8(1), down = _mm256_set1_epi32(-by);
+  for (int i = 0; i < n; ++i, x += GROUP, q += GROUP, low += 16)
+    for (int half = 0; half < 2; ++half) {
+      __m256i v[4], sum = _mm256_setzero_si256();
+      for (int m = 0; m < 4; ++m) v[m] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + (2 * m + half) * 32));
+      turn(v);
+      for (int m = 0; m < 4; ++m) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + (4 * half + m) * 32), v[m]);
+        sum = _mm256_dpbusd_avx_epi32(sum, ones, v[m]);
+      }
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(low + half * 8), _mm256_mullo_epi32(sum, down));
+    }
+}
+// 1 行を計算するときに使い回す、1 群分の係数。lo と hi は、前半と後半のレーンに掛ける
+struct Coefs {
+  __m256i lo, hi, min;
+  __m256 d, dmin;
+};
+// 開いた 1 群 v と、N 本(1〜8)の活性値の積を、acc に足す
+template <int N, Form F, bool PAIRED>
+__m256 lane_group(const __m256i* v, const Coefs& c, const int8_t* x, const int* low, const void* sums, const float* xs, __m256 acc) {
+  constexpr bool Q4 = F == Form::Same, MIN = !Q4 && has_min(F);
+  // 呼び出しのまま残ると、レジスターの退避に、積和の数割の時間がかかる
+#ifdef _MSC_VER
+  const auto half = [&](int h, __m256i* out) [[msvc::forceinline]] {
+#else
+  const auto half = [&](int h, __m256i* out) __attribute__((always_inline)) {
+#endif
+    const auto start = [&](int j) { return Q4 || MIN ? _mm256_setzero_si256() : _mm256_loadu_si256(reinterpret_cast<const __m256i*>(low + j * 16 + h * 8)); };
+    __m256i s0 = start(0), s1, s2, s3, s4, s5, s6, s7;
+    s1 = s2 = s3 = s4 = s5 = s6 = s7 = _mm256_setzero_si256();
+    if constexpr (N > 1) s1 = start(1);
+    if constexpr (N > 2) s2 = start(2);
+    if constexpr (N > 3) s3 = start(3);
+    if constexpr (N > 4) s4 = start(4);
+    if constexpr (N > 5) s5 = start(5);
+    if constexpr (N > 6) s6 = start(6);
+    if constexpr (N > 7) s7 = start(7);
+    for (int m = 0; m < 4; ++m) {
+      const __m256i a = v[h * 4 + m];
+      const int8_t* const p = x + (h * 4 + m) * 32;
+      const auto one = [&](__m256i& s, int j) { s = _mm256_dpbusd_avx_epi32(s, a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + j * GROUP))); };
+      one(s0, 0);
+      if constexpr (N > 1) one(s1, 1);
+      if constexpr (N > 2) one(s2, 2);
+      if constexpr (N > 3) one(s3, 3);
+      if constexpr (N > 4) one(s4, 4);
+      if constexpr (N > 5) one(s5, 5);
+      if constexpr (N > 6) one(s6, 6);
+      if constexpr (N > 7) one(s7, 7);
+    }
+    out[0] = s0;
+    if constexpr (N > 1) out[1] = s1;
+    if constexpr (N > 2) out[2] = s2;
+    if constexpr (N > 3) out[3] = s3;
+    if constexpr (N > 4) out[4] = s4;
+    if constexpr (N > 5) out[5] = s5;
+    if constexpr (N > 6) out[6] = s6;
+    if constexpr (N > 7) out[7] = s7;
+  };
+  __m256i a[N], b[N], s[8];
+  half(0, a), half(1, b);
+  for (int j = 0; j < N; ++j) {
+    // 同じ係数を 2 つずつのレーンが持つなら、先に足す
+    if constexpr (PAIRED) s[j] = _mm256_mullo_epi32(c.lo, _mm256_add_epi32(_mm256_permute2x128_si256(a[j], b[j], 0x20), _mm256_permute2x128_si256(a[j], b[j], 0x31)));
+    else s[j] = _mm256_add_epi32(_mm256_mullo_epi32(c.lo, a[j]), _mm256_mullo_epi32(c.hi, b[j]));
+  }
+  for (int j = N; j < 8; ++j) s[j] = _mm256_setzero_si256();
+  const __m256 f = _mm256_loadu_ps(xs);
+  acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each<N>(s)), f), c.d, acc);
+  if constexpr (Q4 || MIN) {
+    for (int j = 0; j < N; ++j) s[j] = _mm256_madd_epi16(c.min, _mm256_loadu_si256(static_cast<const __m256i*>(sums) + j));
+    acc = _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each<N>(s)), f), c.dmin, acc);
+  }
+  return acc;
+}
+// 1 行と、全 T トークンの活性値の積を、acc[T を 8 の倍数に切り上げた数] に足す。重みは 1 度だけ開く
+template <Form F, bool PAIRED>
+void lane_kernel(const uint8_t* w, const Args& args, const int* low, float* acc) {
+  constexpr bool Q4 = F == Form::Same, NIBBLES = Q4 || nibbles(F), MIN = !Q4 && has_min(F);
+  constexpr size_t HEAD = MIN ? 32 : 16, STEP = HEAD + (NIBBLES ? 128 : 256), COEFS = MIN ? 2 : 1;
+  const int T = args.T;
+  const int8_t* x = args.x;
+  const float *xs = args.xs, *d = reinterpret_cast<const float*>(args.aux);
+  const __m256i* sums = Q4 ? reinterpret_cast<const __m256i*>(args.sub) : reinterpret_cast<const __m256i*>(args.pairs);
+  const __m256i mask = _mm256_set1_epi8(15), up = _mm256_set1_epi8(32);
+  const __m256i table = NIBBLES && !Q4 ? _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(args.table))) : mask;
+  // 16 要素ごとの係数 16 個を、前半のレーンの順、後半のレーンの順に並べる。PAIRED では、先頭の 8 個に、両方から 1 つずつを置く
+  const __m128i order = PAIRED ? _mm_setr_epi8(0, 4, 8, 12, 2, 6, 10, 14, -1, -1, -1, -1, -1, -1, -1, -1) : _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+  const __m128i even_odd = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);  // sums16 の並び
+  for (int g = 0; g < args.G; ++g, w += STEP, d += COEFS) {
+    for (size_t p = 0; p < STEP; p += 64) _mm_prefetch(reinterpret_cast<const char*>(w + args.ahead + p), _MM_HINT_T0);
+    const auto load = [&](int i) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + HEAD) + i); };
+    __m256i v[8];
+    if constexpr (NIBBLES) {
+      __m256i b[4] = {load(0), load(1), load(2), load(3)};
+      turn(b);
+      for (int m = 0; m < 4; ++m) {
+        v[m] = _mm256_and_si256(b[m], mask), v[4 + m] = _mm256_and_si256(_mm256_srli_epi16(b[m], 4), mask);
+        if constexpr (!Q4) v[m] = _mm256_shuffle_epi8(table, v[m]), v[4 + m] = _mm256_shuffle_epi8(table, v[4 + m]);
+      }
+    } else {
+      for (int m = 0; m < 4; ++m) v[m] = load(2 * m), v[4 + m] = load(2 * m + 1);
+      turn(v), turn(v + 4);
+      if constexpr (!MIN)
+        for (auto& b : v) b = _mm256_add_epi8(b, up);
+    }
+    Coefs c;
+    if constexpr (Q4) {
+      uint32_t h[4];
+      std::memcpy(h, w, 16);
+      const auto six = [](uint32_t a, uint32_t b) { return _mm_insert_epi32(_mm_cvtsi32_si128(int(a & 0x3F3F3F3F)), int((b & 0x0F0F0F0F) | (a >> 2 & 0x30303030)), 1); };
+      c.lo = c.hi = _mm256_cvtepi8_epi32(_mm_shuffle_epi8(six(h[1], h[3]), _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, -1, -1, -1, -1, -1, -1, -1, -1)));
+      c.min = _mm256_cvtepi8_epi32(six(h[2], h[3] >> 4));
+      const __m128 f = _mm_cvtph_ps(_mm_cvtsi32_si128(int(h[0])));
+      c.d = _mm256_broadcastss_ps(f), c.dmin = _mm256_broadcastss_ps(_mm_movehdup_ps(f));
+    } else {
+      const __m128i all = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w)), order);
+      c.lo = _mm256_cvtepi8_epi32(all), c.hi = _mm256_cvtepi8_epi32(_mm_srli_si128(all, 8)), c.d = _mm256_broadcast_ss(d);
+      if constexpr (MIN) c.min = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 16)), even_odd)), c.dmin = _mm256_broadcast_ss(d + 1);
+    }
+    for (int t = 0; t < T; t += 8, x += 8 * GROUP, low += 8 * 16, sums += 8, xs += 8) {
+      const auto run = [&]<int N>(std::integral_constant<int, N>) { _mm256_storeu_ps(acc + t, lane_group<N, F, PAIRED>(v, c, x, low, sums, xs, _mm256_loadu_ps(acc + t))); };
+      const int n = T - t;
+      if (n >= 8) {
+        run(std::integral_constant<int, 8>{});
+        continue;
+      }
+      switch (n) {
+        case 1: run(std::integral_constant<int, 1>{}); break;
+        case 2: run(std::integral_constant<int, 2>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+        case 5: run(std::integral_constant<int, 5>{}); break;
+        case 6: run(std::integral_constant<int, 6>{}); break;
+        default: run(std::integral_constant<int, 7>{});
+      }
+      x -= (8 - n) * GROUP, low -= (8 - n) * 16, sums -= 8 - n, xs -= 8 - n;
+    }
+  }
+}
+
 // F16 と BF16 の 1 行と N 本の活性値の積。
 template <int N, bool BF16>
 __m256 half_kernel(const uint8_t* w, const Args& args) {
-  const auto [G, T, x0, sum, xs0, sub, scales, mins, enc, aux, pairs] = args;
+  const auto [G, T, x0, sum, xs0, sub, scales, mins, enc, aux, pairs, values, ahead, before] = args;
   const int8_t* x = x0;
   const float* xs = xs0;
-  __m256 acc = _mm256_setzero_ps();
+  __m256 acc = before;
   for (int g = 0; g < G; ++g, w += 512, x += size_t(T) * GROUP, xs += T) {
     _mm_prefetch(reinterpret_cast<const char*>(w + 2048), _MM_HINT_T0);
     __m256 s[8];
@@ -301,10 +467,20 @@ __m256 half_kernel(const uint8_t* w, const Args& args) {
 
 using Kernel = __m256 (*)(const uint8_t*, const Args&);
 using Kernels = std::array<Kernel, 8>;
+using LaneKernel = void (*)(const uint8_t*, const Args&, const int*, float*);
+LaneKernel lane_kernel_of(Enc e) {
+  switch (form(e)) {
+    case Form::Same: return lane_kernel<Form::Same, true>;
+    case Form::W4: return paired(e) ? lane_kernel<Form::W4, true> : lane_kernel<Form::W4, false>;
+    case Form::W4Min: return lane_kernel<Form::W4Min, false>;
+    case Form::W8: return lane_kernel<Form::W8, false>;
+    default: return lane_kernel<Form::W8Min, true>;
+  }
+}
 template <bool VNNI, int... I>
 Kernels kernels(Enc e, std::integer_sequence<int, I...>) {
   if (e == Enc::Int4) return {row_kernel<VNNI, I + 1>...};
-  if (e == Enc::Q4K) return {q4k_kernel<VNNI, I + 1>...};
+  if (e == Enc::Q4K) return {q4k_kernel<I + 1>...};
   if (e == Enc::F16) return {half_kernel<I + 1, false>...};
   if (e == Enc::Bf16) return {half_kernel<I + 1, true>...};
   switch (form(e)) {
@@ -322,11 +498,11 @@ Kernels kernels(Enc e, std::integer_sequence<int, I...>) {
   return {};
 }
 
-// 1 行分の係数を単精度にする。
-void row_aux(const Mat& m, int row, float* scale, float* min) {
+// 1 行の、群 [from, to) の係数を単精度にする。
+void row_aux(const Mat& m, int row, int from, int to, float* scale, float* min) {
   const int G = m.groups();
   const uint8_t *a = m.aux + size_t(row) * G * 4, *b = m.mul + size_t(row) * G;
-  for (int g = 0; g < G; ++g) {
+  for (int g = from; g < to; ++g) {
     int32_t pair;
     std::memcpy(&pair, a + g * 4, 4);
     const __m128 f = _mm_cvtph_ps(_mm_cvtsi32_si128(pair));
@@ -354,33 +530,72 @@ bool cpu_supported() {
 }
 bool cpu_has_vnni() { return cpu_supported() && cpuid(7, 0)[0] >= 1 && (cpuid(7, 1)[0] >> 4 & 1); }
 
-void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, bool vnni) {
-  const int G = m.groups();
-  thread_local std::vector<float> aux;
-  aux.resize(size_t(G) * 2);
-  float *scale = aux.data(), *min = scale + G;
+bool Lanes::fits(Enc e) const { return T_ && by_lanes(e) && lift(e) == by_; }
+bool Lanes::reset(Enc e, int groups, int T, bool vnni) {
+  T_ = vnni && by_lanes(e) ? T : 0;
+  if (!T_) return false;
+  by_ = lift(e);
+  const size_t n = size_t(groups) * T;
+  q_.resize(n * GROUP), low_.resize(n * 16);
+  return true;
+}
+void Lanes::fill(const Act& x, int g0, int g1) {
+  const size_t at = size_t(g0) * T_;
+  to_lanes((g1 - g0) * T_, by_, x.q + at * GROUP, q_.data() + at * GROUP, low_.data() + at * 16);
+}
+
+void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, bool vnni, const Lanes* ready) {
+  constexpr int ROWS = 32;
   constexpr auto SEQ = std::make_integer_sequence<int, 8>{};
+  const int G = m.groups(), wide = (T + 7) / 8 * 8;
+  const Mat::Parts z = Mat::parts(m.enc);
+  const size_t each = m.enc == Enc::Int4 || opened(m.enc) ? z.codes : z.all(), line = G * each;
+  thread_local std::vector<float> aux, acc;
   thread_local std::vector<int16_t> pairs;
-  const bool min16 = opened(m.enc) && (has_min(form(m.enc)) || has_low(form(m.enc)));
+  thread_local Lanes own;
+  aux.resize(size_t(G) * 2), acc.resize(size_t(ROWS) * wide);
+  float *scale = aux.data(), *min = scale + G;
+  const Form f = form(m.enc);
+  const bool min16 = opened(m.enc) && (has_min(f) || has_low(f));
   if (min16) pairs.resize(size_t(G) * T * 16), sums16(G, T, x.q, pairs.data());
+  const Lanes* const lanes = !vnni || !by_lanes(m.enc) ? nullptr : ready && ready->fits(m.enc) ? ready : &own;
+  if (lanes == &own) own.reset(m.enc, G, T, vnni), own.fill(x, 0, G);
+  const LaneKernel lane = lanes ? lane_kernel_of(m.enc) : nullptr;
   const Kernels run = vnni ? kernels<true>(m.enc, SEQ) : kernels<false>(m.enc, SEQ);
-  for (int r = r0; r < r1; ++r) {
-    if (m.enc == Enc::Int4) row_aux(m, r, scale, min);
-    const Mat::Parts z = Mat::parts(m.enc);
-    const uint8_t* w = m.codes + size_t(r) * G * (m.enc == Enc::Int4 || opened(m.enc) ? z.codes : z.all());
-    float* o = out + size_t(r) * T;
-    for (int t = 0; t < T; t += 8) {
-      const int n = std::min(8, T - t);
-      const Args a{G, T, x.q + size_t(t) * GROUP, x.sum ? x.sum + t : nullptr, x.scale + t, x.sub ? x.sub + size_t(t) * 8 : nullptr, scale, min, m.enc, m.aux + size_t(r) * G * z.aux, min16 ? pairs.data() + size_t(t) * 16 : nullptr};
-      const __m256 v = _mm256_mul_ps(run[n - 1](w, a), _mm256_set1_ps(m.factor));
-      if (n == 8) {
-        _mm256_storeu_ps(o + t, v);
-      } else {
-        alignas(32) float b[8];
-        _mm256_store_ps(b, v);
-        std::memcpy(o + t, b, size_t(n) * 4);
+  int8_t table[16];
+  for (int i = 0; i < 16; ++i) table[i] = int8_t(level(m.enc, i) + (lanes ? lift(m.enc) : 0));
+  // 1 行を端まで計算すると、活性値が L1 キャッシュに収まらず、毎回 L2 から読むことになる。群を区切り、32 行ずつ計算する
+  const int step = std::clamp((lanes ? 16384 : 32768) / (GROUP * T), 4, std::max(G, 4));
+  for (int top = r0; top < r1; top += ROWS) {
+    const int end = std::min(top + ROWS, r1);
+    std::fill(acc.begin(), acc.end(), 0.f);
+    for (int g = 0; g < G; g += step) {
+      const int n = std::min(step, G - g);
+      const size_t at = size_t(g) * T;
+      for (int r = top; r < end; ++r) {
+        if (m.enc == Enc::Int4) row_aux(m, r, g, g + n, scale, min);
+        const uint8_t* const w = m.codes + size_t(r) * line + g * each;
+        float* const sum = &acc[size_t(r - top) * wide];
+        Args a{n, T, x.q + at * GROUP, x.sum ? x.sum + at : nullptr, x.scale + at, x.sub ? x.sub + at * 8 : nullptr, scale + g, min + g, m.enc, m.aux + (size_t(r) * G + g) * z.aux, min16 ? pairs.data() + at * 16 : nullptr, table};
+        // 次に読むのは、次の行の同じ群。最後の行の次は、先頭の行の続き
+        if (step < G) a.ahead = r + 1 < end ? ptrdiff_t(line) : ptrdiff_t(n * each) - ptrdiff_t(size_t(r - top) * line);
+        if (lane) {
+          a.x = lanes->q() + at * GROUP;
+          lane(w, a, lanes->low() + at * 16, sum);
+          continue;
+        }
+        for (int t = 0; t < T; t += 8) {
+          a.acc = _mm256_loadu_ps(sum + t);
+          _mm256_storeu_ps(sum + t, run[std::min(8, T - t) - 1](w, a));
+          a.x += 8 * GROUP, a.xs += 8;
+          if (a.sum) a.sum += 8;
+          if (a.sub) a.sub += 8 * 8;
+          if (a.pairs) a.pairs += 8 * 16;
+        }
       }
     }
+    for (int r = top; r < end; ++r)
+      for (int t = 0; t < T; ++t) out[size_t(r) * T + t] = acc[size_t(r - top) * wide + t] * m.factor;
   }
 }
 
@@ -433,7 +648,7 @@ void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride) 
   const int G = m.groups();
   std::vector<float> aux(size_t(G) * 2), v(size_t(m.cols));
   if (m.enc == Enc::Int4) {
-    row_aux(m, row, aux.data(), aux.data() + G);
+    row_aux(m, row, 0, G, aux.data(), aux.data() + G);
     for (int i = 0; i < m.cols; ++i) {
       const int g = i / GROUP, e = i % GROUP;
       const uint8_t b = m.codes[(size_t(row) * G + g) * 128 + e / 64 * 32 + e % 32];

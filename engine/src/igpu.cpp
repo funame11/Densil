@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cstring>
 #include <future>
 #include <immintrin.h>
@@ -276,6 +275,10 @@ std::string options(Enc e) {
   }
 }
 
+// まとめて計算するトークン数。半端な数のトークンは、次に大きいカーネルで計算するので、その差は無駄になる
+constexpr std::array WIDTHS{1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16};
+constexpr int MOST = WIDTHS.back();
+
 }  // namespace
 
 struct Igpu::Impl {
@@ -283,8 +286,8 @@ struct Igpu::Impl {
   cl_context ctx = nullptr;
   cl_command_queue q = nullptr;
   cl_device_id dev = nullptr;
-  // まとめて計算するトークン数 1、2、4、8、16 のそれぞれのカーネル。matmul は作り方(options)ごとに持つ
-  using Kernels = std::array<cl_kernel, 5>;
+  // WIDTHS のそれぞれのカーネル。matmul は作り方(options)ごとに持つ
+  using Kernels = std::array<cl_kernel, WIDTHS.size()>;
   std::map<std::string, Kernels> matmul;
   Kernels arrange{};
   struct Buf {
@@ -327,11 +330,11 @@ struct Igpu::Impl {
 
   // 初回は 1 つ 0.5 秒ほどかかるので、並行して作る。2 回目からはドライバーが覚えている。
   Kernels build(const std::string& how, const char* kernel) {
-    const auto one = [&](int i) {
+    const auto one = [&](int width) {
       cl_int e;
       cl_program p = clCreateProgramWithSource(ctx, 1, &SOURCE, nullptr, &e);
       CL(e);
-      const std::string o = "-cl-std=CL3.0 " + how + " -DN=" + std::to_string(1 << i);
+      const std::string o = "-cl-std=CL3.0 " + how + " -DN=" + std::to_string(width);
       if (clBuildProgram(p, 1, &dev, o.c_str(), nullptr, nullptr)) {
         std::string log(4096, 0);
         clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, log.size() - 1, log.data(), nullptr);
@@ -343,11 +346,11 @@ struct Igpu::Impl {
       CL(e);
       return k;
     };
-    std::array<std::future<cl_kernel>, 5> f;
-    for (int i = 0; i < 5; ++i) f[i] = std::async(std::launch::async, one, i);
+    std::array<std::future<cl_kernel>, WIDTHS.size()> f;
+    for (size_t i = 0; i < f.size(); ++i) f[i] = std::async(std::launch::async, one, WIDTHS[i]);
     Kernels ks{};
     std::exception_ptr error;
-    for (int i = 0; i < 5; ++i) try {
+    for (size_t i = 0; i < f.size(); ++i) try {
         ks[i] = f[i].get();
       } catch (...) {
         error = std::current_exception();
@@ -443,12 +446,12 @@ void Igpu::submit(const Input& in, const std::vector<Rows>& work) {
   };
   inputs([&](int id) { d->to_igpu(id); });
   for (const Rows& w : work) d->to_igpu(w.weights), d->to_igpu(w.out);
-  for (int t = 0; t < in.T; t += 16) {
-    const cl_int valid = std::min(16, in.T - t);
-    const int i = std::countr_zero(std::bit_ceil(unsigned(valid)));
+  for (int t = 0; t < in.T; t += MOST) {
+    const cl_int valid = std::min(MOST, in.T - t);
+    const size_t i = size_t(std::ranges::lower_bound(WIDTHS, valid) - WIDTHS.begin());
     cl_kernel k = d->arrange[i];
     arg(k, 0, d->bufs[in.q].mem), arg(k, 1, d->x), arg(k, 2, d->pairs), arg(k, 3, in.T), arg(k, 4, t), arg(k, 5, valid);
-    const size_t items = size_t(in.groups) * 16 << i;
+    const size_t items = size_t(in.groups) * 16 * WIDTHS[i];
     CL(clEnqueueNDRangeKernel(d->q, k, 1, nullptr, &items, nullptr, 0, nullptr, nullptr));
     for (const Rows& w : work) {
       if (w.first >= w.rows) continue;
