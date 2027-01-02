@@ -264,7 +264,11 @@ pub struct Learned {
 
 impl Learned {
     pub fn path(model: &str) -> Option<PathBuf> {
-        Some(folder()?.join(format!("learned-{model}.json")))
+        Some(Self::path_in(&folder()?, model))
+    }
+
+    pub fn path_in(folder: &Path, model: &str) -> PathBuf {
+        folder.join(format!("learned-{model}.json"))
     }
 
     /// もとの係数からかけ離れた値は、ほかのアプリなどの影響と見なして保存しない。保存したら `true`。

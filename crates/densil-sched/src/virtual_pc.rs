@@ -3,11 +3,11 @@
 //! 速さは見込みなので、本物の PC での速さを示すものではない。
 
 use crate::measure::{Layer, synthetic};
-use crate::runtime::{Basis, Forecast, Options, Source, View};
+use crate::runtime::{Basis, Forecast, Options, Source, View, name};
 use densil_core::{DraftConfig, DraftKind, Drafter, Encoding};
 use densil_format::dnst::{Blob, Draft, Entry, Index};
 use densil_plan::machine::Gpu;
-use densil_plan::{Machine, Place, Speeds};
+use densil_plan::{Learned, Machine, Place, Speeds};
 
 struct Pc {
     name: &'static str,
@@ -168,6 +168,7 @@ fn compare(p: &Pc, i: &Index, parallel: u32, every: usize) -> Option<(f64, f64)>
         speeds: &speeds,
         basis: Basis::Standard,
         aim,
+        learned: None,
     };
     let o = Options {
         parallel,
@@ -237,4 +238,46 @@ fn mixed_formats_are_close_to_the_best_too() {
     };
     let some = [&PCS[1], &PCS[6]];
     std::thread::scope(|s| some.iter().for_each(|p| drop(s.spawn(|| run(p)))));
+}
+
+/// 実行中に学んだ値は、動かしていた構成にしかない。それを理由に、起動のたびに内蔵 GPU を使ったり外したりしない。
+#[test]
+fn learned_speeds_do_not_flip_the_integrated_gpu() {
+    let i = model(5120, 17920, 64, &[Encoding::Q4K]);
+    let machine = PCS[1].machine();
+    let mut speeds = PCS[1].speeds();
+    speeds.points[0].cpu_only = 0.95; // 1 トークンだけなら、CPU だけのほうが速い
+    let folder = std::env::temp_dir().join(format!("densil-learned-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let view = View {
+        machine: &machine,
+        speeds: &speeds,
+        basis: Basis::Standard,
+        aim: None,
+        learned: Some(&folder),
+    };
+    let o = Options {
+        context: 4096,
+        ..Options::default()
+    };
+    let choose = || Forecast::choose(&view, &i, None, &o).unwrap();
+    let first = choose();
+    assert!(!first.options.no_igpu);
+    // 熱くなって、どちらの構成でも同じだけ遅くなったときの値を覚える
+    let mut now = first.base.clone();
+    for p in &mut now.points {
+        p.ram_side *= 0.6;
+        p.serial_s *= 1.2;
+    }
+    let learned = Learned {
+        base: first.base.clone(),
+        now,
+    };
+    let name = name(&i.model, &first.sizes);
+    assert!(learned.save(&Learned::path_in(&folder, &name)).unwrap());
+    let second = choose();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(second.basis, Basis::Learned);
+    assert!(!second.options.no_igpu);
+    assert!(second.pace.speed < first.pace.speed);
 }
