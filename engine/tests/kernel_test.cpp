@@ -68,7 +68,7 @@ double error(const ref::Vec& got, const ref::Vec& want) {
   return std::sqrt(e / s);
 }
 
-const int COUNTS[] = {1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 17, 31, 64};
+const int COUNTS[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 16, 17, 31, 64};
 
 }  // namespace
 

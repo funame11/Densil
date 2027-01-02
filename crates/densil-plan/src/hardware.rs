@@ -69,7 +69,7 @@ impl Hardware {
 }
 
 /// 測り方の版。測る内容か、エンジンの速さを変えたら増やす。
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// OS や BIOS の都合による小さな違いは無視する。
 fn gb(bytes: u64) -> u32 {

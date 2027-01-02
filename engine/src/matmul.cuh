@@ -476,6 +476,7 @@ void launch(cudaStream_t s, const Mat& m, const Act& x, const Span& t, float* ou
   const int full = t.count / MOST, rest = t.count % MOST;
   if (full) run(most, 0, full, full * MOST);
   if (!rest) return;
+  if (MOST > 16 && rest > 8 && rest <= 12) return run(std::integral_constant<int, 12>{}, t.count - rest, 1, rest);  // 投機でよく使う数
   switch (std::bit_ceil(unsigned(rest))) {
     case 1: run(std::integral_constant<int, 1>{}, t.count - rest, 1, rest); break;
     case 2: run(std::integral_constant<int, 2>{}, t.count - rest, 1, rest); break;
